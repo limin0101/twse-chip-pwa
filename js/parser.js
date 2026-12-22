@@ -162,6 +162,16 @@ export function aggregateBrokerRows(rawRows) {
     const netShares = b.buyShares - b.sellShares;
     const avgBuyPrice = b.buyShares > 0 ? +(b.buyAmount / b.buyShares).toFixed(2) : 0;
     const avgSellPrice = b.sellShares > 0 ? +(b.sellAmount / b.sellShares).toFixed(2) : 0;
+
+    // 合併同價位明細為精簡陣列 [price, buyShares, sellShares]
+    const lvMap = new Map();
+    for (const lv of b.levels) {
+      const cur = lvMap.get(lv.price) || [lv.price, 0, 0];
+      cur[1] += Math.round(lv.buyShares);
+      cur[2] += Math.round(lv.sellShares);
+      lvMap.set(lv.price, cur);
+    }
+
     return {
       id: b.id,
       name: b.name,
@@ -174,7 +184,8 @@ export function aggregateBrokerRows(rawRows) {
       buyAmount: Math.round(b.buyAmount),
       sellAmount: Math.round(b.sellAmount),
       avgBuyPrice,
-      avgSellPrice
+      avgSellPrice,
+      levels: Array.from(lvMap.values()).sort((x, y) => x[0] - y[0])
     };
   });
 

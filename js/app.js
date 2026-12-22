@@ -2,13 +2,16 @@
 
 import {
   analyzeChipWindow,
+  analyzeIntradayTurningPoints,
   analyzeTurningPointBrokers,
   buildDailyMainForceSeries,
+  computeTechnicalIndicators,
   formatSigned
 } from './analyzer.js';
 import {
   renderBrokerHistoryChart,
   renderInstitutionalChart,
+  renderIntradayTurningChart,
   renderMainForceChart,
   renderMarginChart,
   renderTurningPointsChart
@@ -31,7 +34,7 @@ import {
   parseBrokerCsvText
 } from './parser.js';
 
-const APP_VERSION = 'v1.3';
+const APP_VERSION = 'v1.4';
 const APP_BUILD_DATE = '2026-12-22';
 
 const DEFAULT_WATCHLIST = [
@@ -46,6 +49,9 @@ const state = {
   selectedDate: null,
   brokerFilter: 'all',
   brokerSide: 'buy',
+  turningView: 'intraday',   // 'intraday' = 當日分時走勢 | 'kline' = 日K線＋技術指標
+  klineOverlay: 'ma',        // 'ma' | 'bb' | 'both'
+  klineSubChart: 'kd',       // 'vol' | 'kd' | 'macd' | 'rsi'
   turningRadius: 1,          // 1 = 轉折前後 ±1 日, 0 = 僅轉折當日
   turningRealOnly: false,    // true = 只看實盤 CSV / API
   selectedTurningDate: null, // 選中的轉折日期
@@ -272,6 +278,7 @@ async function loadStockData(code) {
     hasRealBroker,
     hasRealMarket,
     prices,
+    intraday: remote?.intraday || {},
     institutional,
     margin,
     brokerDays
@@ -676,7 +683,118 @@ function renderBrokersTab() {
 }
 
 function renderTurningPointsView(container) {
-  const { prices, brokerDays } = state.merged;
+  const { prices, intraday, brokerDays } = state.merged;
+
+  const modeToggleHtml = `
+    <div class="window-bar" style="grid-template-columns:repeat(2,1fr);margin-bottom:0;" role="tablist" aria-label="轉折圖表模式">
+      <button class="seg-btn ${state.turningView === 'intraday' ? 'active' : ''}" data-tp-view="intraday" type="button">當日分時走勢</button>
+      <button class="seg-btn ${state.turningView === 'kline' ? 'active' : ''}" data-tp-view="kline" type="button">日 K 線＋技術指標</button>
+    </div>
+  `;
+
+  if (state.turningView === 'intraday') {
+    const availIntraDates = Object.keys(intraday || {}).sort();
+    const targetDate =
+      (intraday && intraday[state.selectedDate]?.length ? state.selectedDate : null) ||
+      availIntraDates[availIntraDates.length - 1] ||
+      state.selectedDate ||
+      prices[prices.length - 1]?.date ||
+      '';
+
+    const priceDay = prices.find((p) => p.date === targetDate) || prices[prices.length - 1] || null;
+    const brokerDay = brokerDays.find((d) => d.date === targetDate) || null;
+    const intraBars = (intraday && intraday[targetDate]) || [];
+    const intra = analyzeIntradayTurningPoints(intraBars, priceDay, brokerDay, state.customWatchIds);
+
+    const lowBuyers = filterBrokerList(intra.lowZoneBuyers);
+    const highSellers = filterBrokerList(intra.highZoneSellers);
+
+    const renderZoneRow = (b, side) => `
+      <button class="tp-broker-item" data-broker-id="${escapeHtml(b.id)}" type="button">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <b style="font-size:13px;">${escapeHtml(b.name)}</b>
+            <span class="broker-id">${escapeHtml(b.id)}</span>
+            ${b.tags.map((t) => `<span class="tag ${t.key}">${t.label}</span>`).join('')}
+          </div>
+          <div class="card-sub tabular">${side === 'buy' ? '低檔區買進均價' : '高檔區賣出均價'} ${b.avgPrice} 元 ・ 全日淨 ${formatSigned(b.netLots)} 張</div>
+        </div>
+        <div class="tabular ${side === 'buy' ? 'text-up' : 'text-down'}" style="font-weight:800;font-size:14px;white-space:nowrap;">
+          ${side === 'buy' ? '+' : '-'}${b.lots} 張
+        </div>
+      </button>
+    `;
+
+    const pivotChipsHtml = intra.pivots.length
+      ? intra.pivots
+          .map(
+            (pv) => `
+        <div class="kpi-cell" style="padding:8px 10px;">
+          <div class="kpi-label"><span>${pv.type === 'low' ? '▲ 盤中低點轉折' : '▼ 盤中高點轉折'}</span><span>${escapeHtml(pv.time)}</span></div>
+          <div class="kpi-value tabular ${pv.type === 'low' ? 'text-up' : 'text-down'}" style="font-size:16px;">${pv.price} 元</div>
+          <div class="kpi-foot tabular">${pv.type === 'low' ? `低檔抄底區 ≤ ${intra.lowZoneMax}` : `高檔賣壓區 ≥ ${intra.highZoneMin}`}</div>
+        </div>`
+          )
+          .join('')
+      : '';
+
+    const zoneNote = !brokerDay
+      ? `<div class="empty-chart" style="margin-top:6px;">
+          ${escapeHtml(targetDate)} 尚未匯入官方分點 CSV，匯入後即可顯示當日低檔抄底與高檔出貨分點。
+          <div style="margin-top:8px;"><button id="btnTpGoImport" class="btn-secondary" type="button">前往匯入 CSV</button></div>
+        </div>`
+      : `
+        <div class="card-sub" style="margin-bottom:4px;">
+          ${intra.hasExactLevels ? '依證交所 CSV 逐價位明細精準統計' : '依該日分點均價推估（重新匯入今日 CSV 可啟用逐價位精準統計）'}
+        </div>
+        <div class="tp-split-head">
+          <span class="text-up">▲ 低點價區買最多（≤ ${intra.lowZoneMax} 元）</span>
+          <span class="card-sub">點擊看分點詳情</span>
+        </div>
+        <div>${lowBuyers.length ? lowBuyers.map((b) => renderZoneRow(b, 'buy')).join('') : '<div class="card-sub">此價區無符合分點</div>'}</div>
+
+        <div class="tp-split-head">
+          <span class="text-down">▼ 高點價區賣最多（≥ ${intra.highZoneMin} 元）</span>
+          <span class="card-sub">點擊看分點詳情</span>
+        </div>
+        <div>${highSellers.length ? highSellers.map((b) => renderZoneRow(b, 'sell')).join('') : '<div class="card-sub">此價區無符合分點</div>'}</div>
+      `;
+
+    container.innerHTML = `
+      ${modeToggleHtml}
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">當日盤中分時走勢（${escapeHtml(targetDate)}）</h2>
+            <div class="card-sub tabular">開 ${priceDay?.open ?? '--'} ・ 高 ${intra.dayHigh || '--'} ・ 低 ${intra.dayLow || '--'} ・ 收 ${priceDay?.close ?? '--'}</div>
+          </div>
+          <span class="card-sub">09:00–13:30</span>
+        </div>
+        <div class="chart-legend">
+          <span><i class="legend-dot" style="background:var(--up)"></i>▲ 盤中低點</span>
+          <span><i class="legend-dot" style="background:var(--down)"></i>▼ 盤中高點</span>
+          <span><i class="legend-dot" style="background:var(--trust)"></i>均價 VWAP</span>
+          <span><i class="legend-dot" style="background:var(--text-muted)"></i>昨收 ${intra.prevClose || '--'}</span>
+        </div>
+        ${renderIntradayTurningChart(intra, targetDate)}
+        ${pivotChipsHtml ? `<div class="kpi-grid" style="margin-top:10px;">${pivotChipsHtml}</div>` : ''}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">當日轉折價區：誰在低點買、高點賣</h2>
+          <span class="card-sub">${brokerDay?.source === 'csv' ? '實盤 CSV' : brokerDay ? '範例' : '待匯入'}</span>
+        </div>
+        ${zoneNote}
+      </div>
+    `;
+
+    bindTurningCommonEvents(container);
+    return;
+  }
+
+  // ---- 日 K 線＋技術分析指標與波段轉折視圖 ----
+  const indicatorRows = computeTechnicalIndicators(prices);
   const result = analyzeTurningPointBrokers(prices, brokerDays, {
     windowRadius: state.turningRadius,
     customWatchIds: state.customWatchIds,
@@ -685,11 +803,11 @@ function renderTurningPointsView(container) {
 
   const turns = result.turningPoints;
   if (turns.length === 0) {
-    container.innerHTML = `<div class="card"><div class="empty-chart">尚無足夠日行情資料偵測股價轉折點（至少需 3 個交易日）。</div></div>`;
+    container.innerHTML = `${modeToggleHtml}<div class="card"><div class="empty-chart">尚無足夠日行情資料繪製日 K 線與技術指標（至少需 3 個交易日）。</div></div>`;
+    bindTurningCommonEvents(container);
     return;
   }
 
-  // 預設選取最新一個有實盤 CSV 的轉折點，否則選最新轉折點
   if (!state.selectedTurningDate || !turns.some((t) => t.date === state.selectedTurningDate)) {
     const latestWithCsv = [...turns].reverse().find((t) => t.hasRealCsv);
     state.selectedTurningDate = (latestWithCsv || turns[turns.length - 1]).date;
@@ -697,6 +815,22 @@ function renderTurningPointsView(container) {
 
   const activeTurn = turns.find((t) => t.date === state.selectedTurningDate) || turns[turns.length - 1];
   const isLow = activeTurn.type === 'low';
+  const focusInd =
+    indicatorRows.find((r) => r.date === activeTurn.date) || indicatorRows[indicatorRows.length - 1] || {};
+  const prevIndIdx = indicatorRows.findIndex((r) => r.date === focusInd.date) - 1;
+  const prevInd = prevIndIdx >= 0 ? indicatorRows[prevIndIdx] : null;
+
+  // 判斷技術指標交叉訊號
+  let kdSignal = '';
+  if (focusInd.k !== null && prevInd?.k !== null) {
+    if (prevInd.k <= prevInd.d && focusInd.k > focusInd.d) kdSignal = ' <span class="tag streak">KD金叉</span>';
+    else if (prevInd.k >= prevInd.d && focusInd.k < focusInd.d) kdSignal = ' <span class="tag smart-bear">KD死叉</span>';
+  }
+  let macdSignal = '';
+  if (focusInd.osc !== null && prevInd?.osc !== null) {
+    if (prevInd.osc <= 0 && focusInd.osc > 0) macdSignal = ' <span class="tag streak">MACD翻紅</span>';
+    else if (prevInd.osc >= 0 && focusInd.osc < 0) macdSignal = ' <span class="tag smart-bear">MACD翻綠</span>';
+  }
 
   const pillsHtml = [...turns]
     .reverse()
@@ -739,8 +873,7 @@ function renderTurningPointsView(container) {
 
   const turnDetailBody = activeTurn.missingBrokerData
     ? `<div class="empty-chart" style="margin-top:8px;">
-        此轉折窗口（${escapeHtml(activeTurn.windowDates.join('、'))}）尚未匯入實盤分點 CSV。<br/>
-        每日盤後匯入 CSV 後，系統會自動標記轉折點的主力抄底與高賣分點。
+        此轉折窗口（${escapeHtml(activeTurn.windowDates.join('、'))}）尚未匯入實盤分點 CSV。
         <div style="margin-top:10px;"><button id="btnTpGoImport" class="btn-secondary" type="button">前往匯入 CSV</button></div>
       </div>`
     : `
@@ -784,53 +917,48 @@ function renderTurningPointsView(container) {
         .join('')
     : `<div class="card-sub">累積更多交易日分點 CSV 後，將自動統計低買高賣勝率最高的關鍵分點。</div>`;
 
-  const antiList = filterBrokerList(result.antiBrokers);
-  const antiHtml = antiList.length
-    ? `
-      <div class="card">
-        <div class="card-header">
-          <h2 class="card-title">高買低賣反指標分點</h2>
-          <span class="card-sub">轉折點反向操作居多</span>
-        </div>
-        ${antiList
-          .map(
-            (s) => `
-          <button class="tp-broker-item" data-broker-id="${escapeHtml(s.id)}" type="button">
-            <div>
-              <b>${escapeHtml(s.name)}</b> <span class="broker-id">${escapeHtml(s.id)}</span>
-              <span class="tag smart-warn">反指標</span>
-              <div class="card-sub tabular">高點追買 +${s.highBuyLots} ・ 低點殺出 -${s.lowSellLots} 張</div>
-            </div>
-            <div class="card-sub tabular">命中 ${s.hits}/${s.totalEvents}</div>
-          </button>`
-          )
-          .join('')}
-      </div>`
-    : '';
+  const subLegend =
+    state.klineSubChart === 'kd'
+      ? `<span><i class="legend-dot" style="background:var(--up)"></i>K(${focusInd.k ?? '--'})</span><span><i class="legend-dot" style="background:var(--foreign)"></i>D(${focusInd.d ?? '--'})</span>${kdSignal}`
+      : state.klineSubChart === 'macd'
+        ? `<span><i class="legend-dot" style="background:var(--trust)"></i>DIF(${focusInd.dif ?? '--'})</span><span><i class="legend-dot" style="background:var(--foreign)"></i>DEA(${focusInd.dea ?? '--'})</span><span>OSC(${focusInd.osc ?? '--'})</span>${macdSignal}`
+        : state.klineSubChart === 'rsi'
+          ? `<span><i class="legend-dot" style="background:var(--up)"></i>RSI6(${focusInd.rsi6 ?? '--'})</span><span><i class="legend-dot" style="background:var(--margin-line)"></i>RSI12(${focusInd.rsi12 ?? '--'})</span>`
+          : `<span>量 ${Math.round(focusInd.volumeLots || 0).toLocaleString('zh-TW')} 張</span>`;
 
   container.innerHTML = `
+    ${modeToggleHtml}
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">股價轉折 K 線圖</h2>
-        <span class="card-sub">點擊 K 棒標記或卡片切換</span>
+        <h2 class="card-title">日 K 線與技術分析指標</h2>
+        <span class="card-sub tabular">${escapeHtml(focusInd.date || '')}</span>
       </div>
       <div class="tp-controls">
-        <div class="tp-mini-seg" role="group" aria-label="轉折統計窗口">
-          <button class="tp-mini-btn ${state.turningRadius === 1 ? 'active' : ''}" data-tp-radius="1" type="button">轉折前後 ±1 日</button>
-          <button class="tp-mini-btn ${state.turningRadius === 0 ? 'active' : ''}" data-tp-radius="0" type="button">僅轉折當日</button>
+        <div class="tp-mini-seg" role="group" aria-label="主圖技術指標">
+          <button class="tp-mini-btn ${state.klineOverlay === 'ma' ? 'active' : ''}" data-kl-ov="ma" type="button">MA均線</button>
+          <button class="tp-mini-btn ${state.klineOverlay === 'bb' ? 'active' : ''}" data-kl-ov="bb" type="button">布林通道</button>
+          <button class="tp-mini-btn ${state.klineOverlay === 'both' ? 'active' : ''}" data-kl-ov="both" type="button">全部</button>
         </div>
-        <div class="tp-mini-seg" role="group" aria-label="資料來源篩選">
-          <button class="tp-mini-btn ${!state.turningRealOnly ? 'active' : ''}" data-tp-real="0" type="button">全部</button>
-          <button class="tp-mini-btn ${state.turningRealOnly ? 'active' : ''}" data-tp-real="1" type="button">只看實盤 CSV</button>
+        <div class="tp-mini-seg" role="group" aria-label="副圖技術指標">
+          <button class="tp-mini-btn ${state.klineSubChart === 'vol' ? 'active' : ''}" data-kl-sub="vol" type="button">量</button>
+          <button class="tp-mini-btn ${state.klineSubChart === 'kd' ? 'active' : ''}" data-kl-sub="kd" type="button">KD</button>
+          <button class="tp-mini-btn ${state.klineSubChart === 'macd' ? 'active' : ''}" data-kl-sub="macd" type="button">MACD</button>
+          <button class="tp-mini-btn ${state.klineSubChart === 'rsi' ? 'active' : ''}" data-kl-sub="rsi" type="button">RSI</button>
         </div>
       </div>
-      <div class="chart-legend">
-        <span><i class="legend-dot" style="background:var(--up)"></i>紅K / ▲低點</span>
-        <span><i class="legend-dot" style="background:var(--down)"></i>綠K / ▼高點</span>
-        <span><i class="legend-dot" style="background:var(--trust)"></i>MA5</span>
-        <span><i class="legend-dot" style="background:var(--foreign)"></i>MA20</span>
+
+      <div class="chart-legend tabular" style="margin-bottom:4px;">
+        <span><i class="legend-dot" style="background:var(--trust)"></i>MA5 ${focusInd.ma5 ?? '--'}</span>
+        <span><i class="legend-dot" style="background:var(--margin-line)"></i>MA10 ${focusInd.ma10 ?? '--'}</span>
+        <span><i class="legend-dot" style="background:var(--foreign)"></i>MA20 ${focusInd.ma20 ?? '--'}</span>
+        ${state.klineOverlay !== 'ma' && focusInd.bbUpper ? `<span>BB ${focusInd.bbLower}~${focusInd.bbUpper}</span>` : ''}
       </div>
-      ${renderTurningPointsChart(prices, turns, activeTurn.date)}
+      <div class="chart-legend tabular">${subLegend}</div>
+
+      ${renderTurningPointsChart(indicatorRows, turns, activeTurn.date, {
+        overlay: state.klineOverlay,
+        subChart: state.klineSubChart
+      })}
       <div class="tp-pill-strip" style="margin-top:8px;">${pillsHtml}</div>
     </div>
 
@@ -843,9 +971,10 @@ function renderTurningPointsView(container) {
           <div class="card-sub tabular">
             收盤 ${activeTurn.close} 元${activeTurn.movePct ? ` ・ 後續波段 ${activeTurn.movePct > 0 ? '+' : ''}${activeTurn.movePct}%` : ''}
           </div>
-          <div class="card-sub tabular">
-            統計窗口：${escapeHtml(activeTurn.windowDates.join('、'))}${activeTurn.hasRealCsv ? '（含實盤 CSV）' : activeTurn.hasDemoOnly ? '（範例資料）' : ''}
-          </div>
+        </div>
+        <div class="tp-mini-seg" role="group" aria-label="轉折統計窗口">
+          <button class="tp-mini-btn ${state.turningRadius === 1 ? 'active' : ''}" data-tp-radius="1" type="button">±1日</button>
+          <button class="tp-mini-btn ${state.turningRadius === 0 ? 'active' : ''}" data-tp-radius="0" type="button">當日</button>
         </div>
       </div>
       ${turnDetailBody}
@@ -858,9 +987,32 @@ function renderTurningPointsView(container) {
       </div>
       ${smartHtml}
     </div>
-
-    ${antiHtml}
   `;
+
+  bindTurningCommonEvents(container);
+}
+
+function bindTurningCommonEvents(container) {
+  container.querySelectorAll('[data-tp-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.turningView = btn.dataset.tpView;
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('[data-kl-ov]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.klineOverlay = btn.dataset.klOv;
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('[data-kl-sub]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.klineSubChart = btn.dataset.klSub;
+      renderBrokersTab();
+    });
+  });
 
   container.querySelectorAll('[data-tp-date]').forEach((el) => {
     el.addEventListener('click', () => {

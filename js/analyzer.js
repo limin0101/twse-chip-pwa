@@ -733,3 +733,321 @@ export function analyzeTurningPointBrokers(prices = [], brokerDays = [], options
   };
 }
 
+/**
+ * 計算台股常用日 K 技術分析指標：
+ * - MA5, MA10, MA20
+ * - 布林通道 BB(20, 2)：upper / mid / lower
+ * - KD(9, 3, 3)：RSV / K / D
+ * - MACD(12, 26, 9)：DIF / DEA / OSC
+ * - RSI(6, 12)
+ */
+export function computeTechnicalIndicators(prices = []) {
+  const sorted = [...prices]
+    .filter((p) => p && p.date && Number(p.close) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const n = sorted.length;
+  if (n === 0) return [];
+
+  const rows = sorted.map((p) => {
+    const close = Number(p.close);
+    const open = Number(p.open) > 0 ? Number(p.open) : close;
+    const high = Math.max(Number(p.high) > 0 ? Number(p.high) : close, open, close);
+    const low = Math.min(Number(p.low) > 0 ? Number(p.low) : close, open, close);
+    return {
+      ...p,
+      open,
+      high,
+      low,
+      close,
+      volumeLots: Number(p.volumeLots) || 0,
+      ma5: null,
+      ma10: null,
+      ma20: null,
+      bbUpper: null,
+      bbMid: null,
+      bbLower: null,
+      k: null,
+      d: null,
+      dif: null,
+      dea: null,
+      osc: null,
+      rsi6: null,
+      rsi12: null
+    };
+  });
+
+  // 1. MA5 / MA10 / MA20 & Bollinger Bands (20, 2)
+  for (let i = 0; i < n; i++) {
+    const avg = (period) => {
+      if (i + 1 < period) return null;
+      let s = 0;
+      for (let j = i - period + 1; j <= i; j++) s += rows[j].close;
+      return +(s / period).toFixed(2);
+    };
+    rows[i].ma5 = avg(5);
+    rows[i].ma10 = avg(10);
+    rows[i].ma20 = avg(20);
+
+    if (i + 1 >= 20) {
+      const mean = rows[i].ma20;
+      let sq = 0;
+      for (let j = i - 19; j <= i; j++) {
+        const diff = rows[j].close - mean;
+        sq += diff * diff;
+      }
+      const std = Math.sqrt(sq / 20);
+      rows[i].bbMid = mean;
+      rows[i].bbUpper = +(mean + 2 * std).toFixed(2);
+      rows[i].bbLower = +(mean - 2 * std).toFixed(2);
+    }
+  }
+
+  // 2. KD(9, 3, 3)
+  let prevK = 50;
+  let prevD = 50;
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - 8);
+    let lowest = Infinity;
+    let highest = -Infinity;
+    for (let j = start; j <= i; j++) {
+      if (rows[j].low < lowest) lowest = rows[j].low;
+      if (rows[j].high > highest) highest = rows[j].high;
+    }
+    const rsv = highest > lowest ? ((rows[i].close - lowest) / (highest - lowest)) * 100 : 50;
+    const k = (2 / 3) * prevK + (1 / 3) * rsv;
+    const d = (2 / 3) * prevD + (1 / 3) * k;
+    rows[i].k = +k.toFixed(1);
+    rows[i].d = +d.toFixed(1);
+    prevK = k;
+    prevD = d;
+  }
+
+  // 3. MACD(12, 26, 9)
+  let ema12 = rows[0].close;
+  let ema26 = rows[0].close;
+  let dea = 0;
+  const a12 = 2 / 13;
+  const a26 = 2 / 27;
+  const a9 = 2 / 10;
+  for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      ema12 = rows[i].close * a12 + ema12 * (1 - a12);
+      ema26 = rows[i].close * a26 + ema26 * (1 - a26);
+    }
+    const dif = ema12 - ema26;
+    dea = i === 0 ? dif : dif * a9 + dea * (1 - a9);
+    const osc = dif - dea;
+    rows[i].dif = +dif.toFixed(2);
+    rows[i].dea = +dea.toFixed(2);
+    rows[i].osc = +osc.toFixed(2);
+  }
+
+  // 4. RSI(6) & RSI(12)（Wilder 平滑）
+  const calcRsiSeries = (period, key) => {
+    let avgGain = 0;
+    let avgLoss = 0;
+    for (let i = 1; i < n; i++) {
+      const ch = rows[i].close - rows[i - 1].close;
+      const gain = ch > 0 ? ch : 0;
+      const loss = ch < 0 ? -ch : 0;
+      if (i < period) {
+        avgGain += gain;
+        avgLoss += loss;
+      } else if (i === period) {
+        avgGain = (avgGain + gain) / period;
+        avgLoss = (avgLoss + loss) / period;
+        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
+        rows[i][key] = +(100 - 100 / (1 + rs)).toFixed(1);
+      } else {
+        avgGain = (avgGain * (period - 1) + gain) / period;
+        avgLoss = (avgLoss * (period - 1) + loss) / period;
+        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
+        rows[i][key] = +(100 - 100 / (1 + rs)).toFixed(1);
+      }
+    }
+  };
+  calcRsiSeries(6, 'rsi6');
+  calcRsiSeries(12, 'rsi12');
+
+  return rows;
+}
+
+/**
+ * 分析當日盤中走勢（09:00–13:30）的盤中高低點轉折，
+ * 並比對該日分點 CSV 的逐價位明細（或均價落點），找出在低點價區抄底與高點價區出貨的主力。
+ */
+export function analyzeIntradayTurningPoints(intradayBars = [], priceDay = null, brokerDay = null, customWatchIds = new Set()) {
+  const bars = Array.isArray(intradayBars) ? intradayBars.filter((b) => b && b.t && Number(b.c) > 0) : [];
+  const prevClose =
+    priceDay && Number(priceDay.close) > 0
+      ? +(Number(priceDay.close) - (Number(priceDay.change) || 0)).toFixed(2)
+      : bars.length > 0
+        ? Number(bars[0].o || bars[0].c)
+        : 0;
+
+  let dayHigh = priceDay?.high ? Number(priceDay.high) : 0;
+  let dayLow = priceDay?.low ? Number(priceDay.low) : Infinity;
+
+  // 計算盤中累計 VWAP 與找出盤中高低點轉折
+  let cumPV = 0;
+  let cumV = 0;
+  let highIdx = -1;
+  let lowIdx = -1;
+
+  const enrichedBars = bars.map((b, idx) => {
+    const c = Number(b.c);
+    const h = Math.max(Number(b.h) || c, c);
+    const l = Math.min(Number(b.l) || c, c);
+    const v = Math.max(0, Number(b.v) || 0);
+    cumPV += ((h + l + c) / 3) * (v > 0 ? v : 1);
+    cumV += v > 0 ? v : 1;
+
+    if (highIdx === -1 || h >= bars[highIdx].h) highIdx = idx;
+    if (lowIdx === -1 || l <= bars[lowIdx].l) lowIdx = idx;
+    if (h > dayHigh) dayHigh = h;
+    if (l < dayLow) dayLow = l;
+
+    return {
+      ...b,
+      o: Number(b.o) || c,
+      h,
+      l,
+      c,
+      v,
+      vwap: +(cumPV / Math.max(1, cumV)).toFixed(2)
+    };
+  });
+
+  if (!Number.isFinite(dayLow)) dayLow = priceDay?.close || 0;
+  if (dayHigh <= 0) dayHigh = priceDay?.close || 0;
+
+  // 盤中轉折事件清單：盤中最低點轉折 + 盤中最高點轉折（依時間順序）
+  const pivots = [];
+  if (enrichedBars.length >= 2) {
+    if (lowIdx >= 0) {
+      const lb = enrichedBars[lowIdx];
+      pivots.push({
+        id: 'low',
+        type: 'low',
+        time: lb.t,
+        price: lb.l,
+        close: lb.c,
+        label: `盤中低點 ${lb.t}`,
+        idx: lowIdx
+      });
+    }
+    if (highIdx >= 0 && highIdx !== lowIdx) {
+      const hb = enrichedBars[highIdx];
+      pivots.push({
+        id: 'high',
+        type: 'high',
+        time: hb.t,
+        price: hb.h,
+        close: hb.c,
+        label: `盤中高點 ${hb.t}`,
+        idx: highIdx
+      });
+    }
+    pivots.sort((a, b) => a.idx - b.idx);
+  }
+
+  // 定義當日「低點價區」（最低價 ~ 下緣 35%）與「高點價區」（上緣 35% ~ 最高價）
+  const span = Math.max(1, dayHigh - dayLow);
+  const lowZoneMax = +(dayLow + span * 0.35).toFixed(2);
+  const highZoneMin = +(dayHigh - span * 0.35).toFixed(2);
+
+  // 統計低點價區誰買最多、高點價區誰賣最多
+  const lowZoneBuyers = [];
+  const highZoneSellers = [];
+  let hasExactLevels = false;
+
+  if (brokerDay && Array.isArray(brokerDay.brokers)) {
+    for (const b of brokerDay.brokers) {
+      const cls = classifyBroker(b.id, b.name, customWatchIds);
+      if (Array.isArray(b.levels) && b.levels.length > 0) {
+        hasExactLevels = true;
+        let lowBuySh = 0;
+        let lowBuyAmt = 0;
+        let highSellSh = 0;
+        let highSellAmt = 0;
+
+        for (const lv of b.levels) {
+          const p = Number(lv[0]);
+          const bSh = Number(lv[1]) || 0;
+          const sSh = Number(lv[2]) || 0;
+          if (p <= lowZoneMax && bSh > 0) {
+            lowBuySh += bSh;
+            lowBuyAmt += bSh * p;
+          }
+          if (p >= highZoneMin && sSh > 0) {
+            highSellSh += sSh;
+            highSellAmt += sSh * p;
+          }
+        }
+
+        if (lowBuySh >= 1000) {
+          lowZoneBuyers.push({
+            id: b.id,
+            name: b.name,
+            lots: +(lowBuySh / 1000).toFixed(2),
+            avgPrice: +(lowBuyAmt / lowBuySh).toFixed(1),
+            netLots: +(b.netShares / 1000).toFixed(2),
+            ...cls
+          });
+        }
+        if (highSellSh >= 1000) {
+          highZoneSellers.push({
+            id: b.id,
+            name: b.name,
+            lots: +(highSellSh / 1000).toFixed(2),
+            avgPrice: +(highSellAmt / highSellSh).toFixed(1),
+            netLots: +(b.netShares / 1000).toFixed(2),
+            ...cls
+          });
+        }
+      } else {
+        // 向下相容舊版已存 IndexedDB（尚無 levels 欄位）：改用分點買均價／賣均價判斷是否落在低點／高點價區
+        const netLots = +(b.netShares / 1000).toFixed(2);
+        if (netLots >= 3 && b.avgBuyPrice > 0 && b.avgBuyPrice <= lowZoneMax + span * 0.15) {
+          lowZoneBuyers.push({
+            id: b.id,
+            name: b.name,
+            lots: netLots,
+            avgPrice: b.avgBuyPrice,
+            netLots,
+            ...cls
+          });
+        }
+        if (netLots <= -3 && b.avgSellPrice > 0 && b.avgSellPrice >= highZoneMin - span * 0.15) {
+          highZoneSellers.push({
+            id: b.id,
+            name: b.name,
+            lots: Math.abs(netLots),
+            avgPrice: b.avgSellPrice,
+            netLots,
+            ...cls
+          });
+        }
+      }
+    }
+  }
+
+  lowZoneBuyers.sort((a, b) => b.lots - a.lots);
+  highZoneSellers.sort((a, b) => b.lots - a.lots);
+
+  return {
+    bars: enrichedBars,
+    prevClose,
+    dayHigh,
+    dayLow,
+    lowZoneMax,
+    highZoneMin,
+    pivots,
+    hasExactLevels,
+    lowZoneBuyers: lowZoneBuyers.slice(0, 6),
+    highZoneSellers: highZoneSellers.slice(0, 6)
+  };
+}
+
+

@@ -391,12 +391,67 @@ def load_repo_import_csvs(stock_code: str) -> list[dict]:
     return parsed_days
 
 
+def fetch_intraday_5m(stock_code: str) -> dict[str, list[dict]]:
+    """抓取台股近 5 個交易日 5 分鐘盤中分時走勢（09:00–13:30，供當日走勢與盤中轉折圖使用）"""
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{urllib.parse.quote(stock_code)}.TW?interval=5m&range=5d"
+    )
+    payload = fetch_json(url, timeout=20)
+    if not payload:
+        return {}
+
+    chart = payload.get("chart") or {}
+    results = chart.get("result") or []
+    if not results:
+        return {}
+
+    item = results[0]
+    timestamps = item.get("timestamp") or []
+    quotes = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+    opens = quotes.get("open") or []
+    highs = quotes.get("high") or []
+    lows = quotes.get("low") or []
+    closes = quotes.get("close") or []
+    vols = quotes.get("volume") or []
+
+    by_date: dict[str, list[dict]] = {}
+    for idx, ts in enumerate(timestamps):
+        if ts is None or idx >= len(closes) or closes[idx] is None:
+            continue
+        t_local = dt.datetime.fromtimestamp(ts, tz=TAIPEI_TZ)
+        date_iso = t_local.strftime("%Y-%m-%d")
+        time_str = t_local.strftime("%H:%M")
+        # 僅保留台股正常盤中時段（09:00 ~ 13:35）
+        if time_str < "09:00" or time_str > "13:35":
+            continue
+        c = round(float(closes[idx]), 2)
+        o = round(float(opens[idx]), 2) if idx < len(opens) and opens[idx] is not None else c
+        h = round(float(highs[idx]), 2) if idx < len(highs) and highs[idx] is not None else max(o, c)
+        l = round(float(lows[idx]), 2) if idx < len(lows) and lows[idx] is not None else min(o, c)
+        v_lots = round((float(vols[idx]) if idx < len(vols) and vols[idx] is not None else 0.0) / 1000.0, 2)
+        by_date.setdefault(date_iso, []).append(
+            {"t": time_str, "o": o, "h": h, "l": l, "c": c, "v": v_lots}
+        )
+
+    return by_date
+
+
 def merge_by_date(existing: list[dict], incoming: list[dict], limit: int = 60) -> list[dict]:
     by_date = {item["date"]: item for item in existing if item.get("date")}
     for item in incoming:
         if item.get("date"):
             by_date[item["date"]] = item
     return sorted(by_date.values(), key=lambda x: x["date"])[-limit:]
+
+
+def merge_intraday(existing: dict, incoming: dict, max_days: int = 15) -> dict:
+    merged = dict(existing or {})
+    for d, bars in (incoming or {}).items():
+        if bars:
+            merged[d] = bars
+    keep_dates = sorted(merged.keys())[-max_days:]
+    return {d: merged[d] for d in keep_dates}
 
 
 def main() -> None:
@@ -410,7 +465,7 @@ def main() -> None:
     existing_store: dict[str, dict] = {}
     recent_dates: set[str] = set()
 
-    # 1. 抓取各檔日行情並收集最近交易日
+    # 1. 抓取各檔日行情、盤中 5 分鐘走勢並收集最近交易日
     for s in stocks:
         code = s["code"]
         out_path = DATA_DIR / f"{code}.json"
@@ -430,6 +485,9 @@ def main() -> None:
         for p in merged_prices[-lookback:]:
             recent_dates.add(p["date"])
 
+        intraday_new = fetch_intraday_5m(code)
+        merged_intraday = merge_intraday(cur.get("intraday", {}), intraday_new, max_days=15)
+
         existing_store[code] = {
             "stockCode": code,
             "stockName": s.get("name", code),
@@ -437,6 +495,7 @@ def main() -> None:
             "updatedAt": dt.datetime.now(TAIPEI_TZ).isoformat(timespec="seconds"),
             "isDemo": False,
             "prices": merged_prices,
+            "intraday": merged_intraday,
             "institutional": cur.get("institutional", []),
             "margin": cur.get("margin", []),
             "brokerDays": cur.get("brokerDays", []),

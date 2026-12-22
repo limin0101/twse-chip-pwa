@@ -10,6 +10,7 @@ on:
     paths:
       - "config/watchlist.json"
       - "imports/**/*.csv"
+      - "scripts/fetch_daily_data.py"
 
 permissions:
   contents: write
