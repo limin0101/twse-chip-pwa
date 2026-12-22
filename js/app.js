@@ -1663,18 +1663,19 @@ function renderSettingsTab() {
 
   $('#btnForceReload').addEventListener('click', async () => {
     try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
       if ('caches' in window) {
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));
       }
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((r) => r.update()));
-      }
     } catch {
       // Ignore cache clear errors
     }
-    window.location.reload();
+    const base = window.location.href.split('?')[0];
+    window.location.replace(`${base}?t=${Date.now()}`);
   });
 
   $('#btnClearLocal').addEventListener('click', async () => {
