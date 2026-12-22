@@ -31,6 +31,9 @@ import {
   parseBrokerCsvText
 } from './parser.js';
 
+const APP_VERSION = 'v1.3';
+const APP_BUILD_DATE = '2026-12-22';
+
 const DEFAULT_WATCHLIST = [
   { code: '6446', name: '藥華藥', industry: '生技醫療業' }
 ];
@@ -1432,16 +1435,24 @@ function renderSettingsTab() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">資料管理</h2>
+        <h2 class="card-title">版本與資料管理</h2>
+        <span class="version-tag tabular">${APP_VERSION} ・ ${APP_BUILD_DATE}</span>
       </div>
-      <button id="btnClearLocal" class="btn-danger" type="button">清除本機所有已匯入 CSV 分點資料</button>
+      <div class="btn-row">
+        <button id="btnForceReload" class="btn-secondary" type="button">強制更新至最新版</button>
+        <button id="btnClearLocal" class="btn-danger" type="button">清除本機 CSV</button>
+      </div>
     </div>
   `;
+
+  const verEl = $('#appVersion');
+  if (verEl) verEl.textContent = APP_VERSION;
 
   container.querySelectorAll('.btn-switch-stock').forEach((btn) => {
     btn.addEventListener('click', async () => {
       state.stockCode = btn.dataset.code;
       state.selectedDate = null;
+      state.selectedTurningDate = null;
       renderStockSelect();
       await loadStockData(state.stockCode);
       switchTab('overview');
@@ -1475,6 +1486,7 @@ function renderSettingsTab() {
     }
     state.stockCode = code;
     state.selectedDate = null;
+    state.selectedTurningDate = null;
     renderStockSelect();
     await loadStockData(code);
     showToast(`已新增並切換至 ${code} ${name}`);
@@ -1496,6 +1508,22 @@ function renderSettingsTab() {
     await setMeta('custom_brokers', Array.from(state.customWatchIds));
     renderAll();
     showToast(`已加入關注分點：${val}`);
+  });
+
+  $('#btnForceReload').addEventListener('click', async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update()));
+      }
+    } catch {
+      // Ignore cache clear errors
+    }
+    window.location.reload();
   });
 
   $('#btnClearLocal').addEventListener('click', async () => {
