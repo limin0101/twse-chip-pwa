@@ -808,8 +808,8 @@ function renderTurningPointsView(container) {
   container.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">股價波段轉折點</h2>
-        <span class="card-sub">點擊標記或卡片切換轉折日</span>
+        <h2 class="card-title">股價轉折 K 線圖</h2>
+        <span class="card-sub">點擊 K 棒標記或卡片切換</span>
       </div>
       <div class="tp-controls">
         <div class="tp-mini-seg" role="group" aria-label="轉折統計窗口">
@@ -822,8 +822,10 @@ function renderTurningPointsView(container) {
         </div>
       </div>
       <div class="chart-legend">
-        <span><i class="legend-dot" style="background:var(--up)"></i>▲ 波段低點／轉強</span>
-        <span><i class="legend-dot" style="background:var(--down)"></i>▼ 波段高點／回檔</span>
+        <span><i class="legend-dot" style="background:var(--up)"></i>紅K / ▲低點</span>
+        <span><i class="legend-dot" style="background:var(--down)"></i>綠K / ▼高點</span>
+        <span><i class="legend-dot" style="background:var(--trust)"></i>MA5</span>
+        <span><i class="legend-dot" style="background:var(--foreign)"></i>MA20</span>
       </div>
       ${renderTurningPointsChart(prices, turns, activeTurn.date)}
       <div class="tp-pill-strip" style="margin-top:8px;">${pillsHtml}</div>

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'twse-chip-pwa-v2';
+const CACHE_NAME = 'twse-chip-pwa-v3';
 const APP_SHELL = [
   './',
   './index.html',

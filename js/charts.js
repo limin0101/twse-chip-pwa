@@ -281,82 +281,173 @@ export function renderBrokerHistoryChart(history) {
 }
 
 /**
- * 股價走勢與轉折點標記圖（🔺 波段低點 / 🔻 波段高點）
+ * 股價轉折點台股 K 線圖（紅綠 K 棒＋上下影線＋MA5/MA20＋成交量＋▲波段低點 / ▼波段高點）
  */
 export function renderTurningPointsChart(prices, turningPoints = [], selectedDate = null) {
   if (!prices || prices.length < 2) {
-    return '<div class="empty-chart">尚無足夠日行情資料偵測轉折點</div>';
+    return '<div class="empty-chart">尚無足夠日行情資料繪製 K 線圖</div>';
   }
 
-  const data = prices.slice(-37);
-  const W = 560;
-  const H = 190;
-  const padL = 46;
-  const padR = 16;
-  const padT = 22;
-  const padB = 26;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const allSorted = [...prices]
+    .filter((p) => p && p.date && Number(p.close) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
 
-  const closes = data.map((p) => p.close);
-  const minP = Math.min(...closes) * 0.985;
-  const maxP = Math.max(...closes) * 1.015;
-  const span = Math.max(1, maxP - minP);
-  const step = plotW / Math.max(1, data.length - 1);
+  // 先在完整序列上計算 MA5 與 MA20，避免視窗左端缺值
+  const withMa = allSorted.map((p, idx) => {
+    const close = Number(p.close);
+    const open = Number(p.open) > 0 ? Number(p.open) : close;
+    const high = Math.max(Number(p.high) > 0 ? Number(p.high) : close, open, close);
+    const low = Math.min(Number(p.low) > 0 ? Number(p.low) : close, open, close);
 
-  const coordByDate = new Map();
-  const pts = data.map((p, idx) => {
-    const x = padL + step * idx;
-    const y = padT + plotH - ((p.close - minP) / span) * plotH;
-    coordByDate.set(p.date, { x, y, close: p.close });
-    return { x, y, date: p.date };
+    const calcMa = (period) => {
+      if (idx + 1 < period) return null;
+      let s = 0;
+      for (let k = idx - period + 1; k <= idx; k++) s += Number(allSorted[k].close);
+      return s / period;
+    };
+
+    return {
+      ...p,
+      open,
+      high,
+      low,
+      close,
+      volumeLots: Number(p.volumeLots) || 0,
+      ma5: calcMa(5),
+      ma20: calcMa(20)
+    };
   });
 
-  const lineD = pts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
-  const areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${(H - padB).toFixed(1)} L${pts[0].x.toFixed(1)},${(H - padB).toFixed(1)} Z`;
+  const data = withMa.slice(-37);
+  const W = 560;
+  const H = 246;
+  const padL = 46;
+  const padR = 14;
+  const padT = 26;
+  const priceBottom = 176;
+  const volTop = 186;
+  const volBottom = 224;
+  const plotW = W - padL - padR;
+  const priceH = priceBottom - padT;
+  const volH = volBottom - volTop;
 
+  const rawMin = Math.min(...data.map((d) => d.low));
+  const rawMax = Math.max(...data.map((d) => d.high));
+  const padSpan = Math.max(5, (rawMax - rawMin) * 0.14);
+  const minP = rawMin - padSpan;
+  const maxP = rawMax + padSpan;
+  const pSpan = Math.max(1, maxP - minP);
+
+  const maxVol = Math.max(10, ...data.map((d) => d.volumeLots));
+  const step = plotW / Math.max(1, data.length);
+  const bodyW = Math.max(4, Math.min(11, step * 0.62));
+
+  const yOfPrice = (p) => padT + priceH - ((p - minP) / pSpan) * priceH;
+
+  const tpMap = new Map(turningPoints.map((tp) => [tp.date, tp]));
+  const coordByDate = new Map();
+
+  let highlightSvg = '';
+  let candlesSvg = '';
+  let volsSvg = '';
   let labelsSvg = '';
-  [0, Math.floor(data.length / 2), data.length - 1].forEach((idx) => {
-    const pt = pts[idx];
-    if (pt) {
-      labelsSvg += `<text x="${pt.x.toFixed(1)}" y="${H - 7}" text-anchor="middle" class="chart-axis">${esc(shortDate(pt.date))}</text>`;
+  const ma5Pts = [];
+  const ma20Pts = [];
+
+  data.forEach((d, idx) => {
+    const cx = padL + step * idx + step / 2;
+    const yOpen = yOfPrice(d.open);
+    const yClose = yOfPrice(d.close);
+    const yHigh = yOfPrice(d.high);
+    const yLow = yOfPrice(d.low);
+
+    // 台股慣例：紅 K（收 >= 開；平盤時依漲跌判斷）
+    const isUp = d.close > d.open || (d.close === d.open && (Number(d.change) || 0) >= 0);
+    const color = isUp ? 'var(--up)' : 'var(--down)';
+
+    coordByDate.set(d.date, { x: cx, yHigh, yLow, yClose, close: d.close });
+
+    if (d.date === selectedDate) {
+      const colW = Math.max(bodyW + 6, step * 0.9);
+      highlightSvg += `
+        <rect x="${(cx - colW / 2).toFixed(1)}" y="${padT - 6}" width="${colW.toFixed(1)}" height="${(volBottom - padT + 8).toFixed(1)}" rx="3" fill="${color}" opacity="0.09"/>
+        <line x1="${cx.toFixed(1)}" y1="${padT - 6}" x2="${cx.toFixed(1)}" y2="${volBottom + 2}" stroke="${color}" stroke-width="1" stroke-dasharray="3 2" opacity="0.55"/>
+      `;
+    }
+
+    // 上下影線 + K 棒實體
+    const bodyTop = Math.min(yOpen, yClose);
+    const bodyH = Math.max(1.8, Math.abs(yClose - yOpen));
+    const tp = tpMap.get(d.date);
+    const clickAttr = tp ? `class="tp-marker" data-tp-date="${esc(d.date)}" style="cursor:pointer;"` : '';
+
+    candlesSvg += `
+      <g ${clickAttr}>
+        <line x1="${cx.toFixed(1)}" y1="${yHigh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yLow.toFixed(1)}" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>
+        <rect x="${(cx - bodyW / 2).toFixed(1)}" y="${bodyTop.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bodyH.toFixed(1)}" rx="0.8" fill="${color}"/>
+        <title>${esc(d.date)} 開:${d.open} 高:${d.high} 低:${d.low} 收:${d.close} 量:${Math.round(d.volumeLots)}張</title>
+      </g>
+    `;
+
+    // 成交量柱
+    const vh = Math.max(1.2, (d.volumeLots / maxVol) * volH);
+    const vy = volBottom - vh;
+    volsSvg += `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${vy.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${vh.toFixed(1)}" rx="0.8" fill="${color}" opacity="0.48"/>`;
+
+    if (d.ma5 !== null) ma5Pts.push(`${cx.toFixed(1)},${yOfPrice(d.ma5).toFixed(1)}`);
+    if (d.ma20 !== null) ma20Pts.push(`${cx.toFixed(1)},${yOfPrice(d.ma20).toFixed(1)}`);
+
+    if (idx === 0 || idx === Math.floor(data.length / 2) || idx === data.length - 1) {
+      labelsSvg += `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-axis">${esc(shortDate(d.date))}</text>`;
     }
   });
 
+  // 轉折點 ▲ / ▼ 箭頭與日期標記（精準貼在對應 K 棒的下影線下方／上影線上方）
   let markersSvg = '';
   for (const tp of turningPoints) {
     const c = coordByDate.get(tp.date);
     if (!c) continue;
     const isSel = tp.date === selectedDate;
     const isLow = tp.type === 'low';
-    const cls = isLow ? 'fill-up' : 'fill-down';
-    const triY = isLow ? c.y + 11 : c.y - 11;
+    const color = isLow ? 'var(--up)' : 'var(--down)';
+    const triY = isLow ? Math.min(priceBottom - 6, c.yLow + 9) : Math.max(padT + 2, c.yHigh - 9);
     const triPts = isLow
-      ? `${c.x.toFixed(1)},${(triY - 6).toFixed(1)} ${(c.x - 5.5).toFixed(1)},${(triY + 4).toFixed(1)} ${(c.x + 5.5).toFixed(1)},${(triY + 4).toFixed(1)}`
-      : `${c.x.toFixed(1)},${(triY + 6).toFixed(1)} ${(c.x - 5.5).toFixed(1)},${(triY - 4).toFixed(1)} ${(c.x + 5.5).toFixed(1)},${(triY - 4).toFixed(1)}`;
-    const lblY = isLow ? triY + 14 : triY - 7;
+      ? `${c.x.toFixed(1)},${(triY - 5).toFixed(1)} ${(c.x - 5).toFixed(1)},${(triY + 4).toFixed(1)} ${(c.x + 5).toFixed(1)},${(triY + 4).toFixed(1)}`
+      : `${c.x.toFixed(1)},${(triY + 5).toFixed(1)} ${(c.x - 5).toFixed(1)},${(triY - 4).toFixed(1)} ${(c.x + 5).toFixed(1)},${(triY - 4).toFixed(1)}`;
+    const lblY = isLow ? Math.min(priceBottom + 7, triY + 13) : Math.max(12, triY - 7);
 
     markersSvg += `
       <g class="tp-marker" data-tp-date="${esc(tp.date)}" style="cursor:pointer;">
-        ${isSel ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="9" fill="none" stroke="${isLow ? 'var(--up)' : 'var(--down)'}" stroke-width="2" opacity="0.75"/>` : ''}
-        <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" class="${cls}"/>
-        <polygon points="${triPts}" class="${cls}"/>
-        <text x="${c.x.toFixed(1)}" y="${Math.max(12, Math.min(H - 16, lblY)).toFixed(1)}" text-anchor="middle" class="chart-axis" style="font-weight:700;fill:${isLow ? 'var(--up)' : 'var(--down)'};">${esc(shortDate(tp.date))}</text>
+        ${isSel ? `<circle cx="${c.x.toFixed(1)}" cy="${triY.toFixed(1)}" r="8.5" fill="none" stroke="${color}" stroke-width="1.6" opacity="0.8"/>` : ''}
+        <polygon points="${triPts}" fill="${color}"/>
+        <text x="${c.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" class="chart-axis" style="font-weight:700;fill:${color};">${esc(shortDate(tp.date))}</text>
         <title>${esc(tp.date)} ${esc(tp.label)} 收盤 ${tp.close}</title>
       </g>
     `;
   }
 
+  const midP = (maxP + minP) / 2;
+
   return `
-    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="股價轉折點走勢圖">
+    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="股價轉折點 K 線圖">
+      <!-- 主圖格線與價位軸 -->
       <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="chart-grid"/>
-      <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" class="chart-grid"/>
-      <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" class="chart-grid"/>
-      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="chart-axis">${Math.round(maxP).toLocaleString()}</text>
-      <text x="${padL - 6}" y="${(padT + plotH / 2 + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${Math.round((maxP + minP) / 2).toLocaleString()}</text>
-      <text x="${padL - 6}" y="${H - padB + 4}" text-anchor="end" class="chart-axis">${Math.round(minP).toLocaleString()}</text>
-      <path d="${areaD}" fill="var(--price-line)" opacity="0.06"/>
-      <path d="${lineD}" fill="none" class="stroke-price" stroke-width="2" stroke-linejoin="round"/>
+      <line x1="${padL}" y1="${(padT + priceH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + priceH / 2).toFixed(1)}" class="chart-grid"/>
+      <line x1="${padL}" y1="${priceBottom}" x2="${W - padR}" y2="${priceBottom}" class="chart-zero"/>
+      <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="chart-axis">${Math.round(maxP).toLocaleString()}</text>
+      <text x="${padL - 5}" y="${(padT + priceH / 2 + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${Math.round(midP).toLocaleString()}</text>
+      <text x="${padL - 5}" y="${priceBottom + 3}" text-anchor="end" class="chart-axis">${Math.round(minP).toLocaleString()}</text>
+
+      <!-- 成交量分隔區 -->
+      <line x1="${padL}" y1="${volBottom}" x2="${W - padR}" y2="${volBottom}" class="chart-grid"/>
+      <text x="${padL - 5}" y="${volTop + 8}" text-anchor="end" class="chart-axis">${Math.round(maxVol).toLocaleString()}</text>
+      <text x="${padL - 5}" y="${volBottom}" text-anchor="end" class="chart-axis">量</text>
+
+      ${highlightSvg}
+      ${ma20Pts.length >= 2 ? `<polyline points="${ma20Pts.join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.35" opacity="0.85" stroke-linejoin="round"/>` : ''}
+      ${ma5Pts.length >= 2 ? `<polyline points="${ma5Pts.join(' ')}" fill="none" stroke="var(--trust)" stroke-width="1.35" opacity="0.9" stroke-linejoin="round"/>` : ''}
+      ${candlesSvg}
+      ${volsSvg}
       ${markersSvg}
       ${labelsSvg}
     </svg>
