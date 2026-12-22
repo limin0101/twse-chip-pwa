@@ -1,0 +1,26 @@
+{
+  "name": "台股分點籌碼日報 — 6446 藥華藥",
+  "short_name": "籌碼日報",
+  "description": "台股分點進出 CSV 匯入與每日籌碼分析手機版 PWA（支援主力買賣超、集中度、買賣家數差、隔日沖偵測、三大法人與融資融券）",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F5F1",
+  "theme_color": "#16202A",
+  "lang": "zh-Hant-TW",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

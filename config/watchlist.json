@@ -1,0 +1,11 @@
+{
+  "stocks": [
+    {
+      "code": "6446",
+      "name": "藥華藥",
+      "market": "TWSE",
+      "industry": "生技醫療業"
+    }
+  ],
+  "lookback_days": 30
+}

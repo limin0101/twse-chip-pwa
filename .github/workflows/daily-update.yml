@@ -1,0 +1,44 @@
+name: Daily TWSE Chip Data Update
+
+on:
+  schedule:
+    # 台灣時間週一至週五 18:30 與 21:30 自動更新（UTC+8）
+    - cron: "30 10 * * 1-5"
+    - cron: "30 13 * * 1-5"
+  workflow_dispatch:
+  push:
+    paths:
+      - "config/watchlist.json"
+      - "imports/**/*.csv"
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch daily TWSE data (6446 & watchlist)
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python scripts/fetch_daily_data.py
+
+      - name: Commit updated data JSON
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --staged --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "chore(data): update daily TWSE chip data ($(TZ=Asia/Taipei date +%Y-%m-%d))"
+            git push
+          fi

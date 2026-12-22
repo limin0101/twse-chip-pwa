@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="台股分點進出 CSV 匯入與每日籌碼分析手機版 PWA，預設追蹤 6446 藥華藥，支援主力買賣超、集中度、買賣家數差、隔日沖標記、三大法人與融資融券。" />
+  <meta name="theme-color" content="#16202A" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="籌碼日報" />
+  <title>籌碼日報｜6446 藥華藥分點進出與每日籌碼分析</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 頂部固定股價與日期列 -->
+    <header class="app-header">
+      <div class="header-top">
+        <div class="stock-identity">
+          <select id="stockSelect" class="stock-select" aria-label="切換追蹤個股"></select>
+          <span id="dataBadge" class="data-badge">載入中</span>
+        </div>
+        <div class="header-actions">
+          <button id="btnQuickImport" class="btn-chip" type="button" title="匯入證交所分點 CSV">+ 匯入 CSV</button>
+          <button id="btnThemeToggle" class="btn-icon" type="button" aria-label="切換深淺色主題" title="切換主題">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="quote-strip">
+        <div class="quote-left">
+          <h1 id="headerTitle" class="quote-price tabular">--</h1>
+          <span id="headerChange" class="quote-change tabular">--</span>
+        </div>
+        <div class="quote-right">
+          <label class="date-picker-inline">
+            <span class="sr-only">選擇分析日期</span>
+            <select id="dateSelect" class="date-select" aria-label="選擇交易日期"></select>
+          </label>
+          <span id="headerVol" class="quote-vol tabular">量 -- 張</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 提示條（當使用示範資料或有更新訊息時顯示） -->
+    <div id="demoBanner" class="demo-banner hidden">
+      <span>目前顯示 6446 範例資料；匯入 <code>bsr.twse.com.tw</code> CSV 或啟用 GitHub Actions 即自動切為實盤。</span>
+      <button id="btnBannerImport" class="link-btn" type="button">去匯入</button>
+    </div>
+
+    <!-- 主內容區（五個頁籤） -->
+    <main class="app-main">
+      <!-- 1. 總覽 -->
+      <section id="tab-overview" class="tab-panel active" aria-label="籌碼總覽">
+        <div class="window-bar" id="overviewWindowBar" role="tablist" aria-label="統計區間">
+          <button class="seg-btn active" data-window="1" type="button">單日</button>
+          <button class="seg-btn" data-window="5" type="button">近 5 日</button>
+          <button class="seg-btn" data-window="10" type="button">近 10 日</button>
+          <button class="seg-btn" data-window="20" type="button">近 20 日</button>
+        </div>
+        <div id="overviewContent" class="stack"></div>
+      </section>
+
+      <!-- 2. 分點進出 -->
+      <section id="tab-brokers" class="tab-panel" aria-label="分點進出排行">
+        <div class="window-bar" id="brokerWindowBar" role="tablist" aria-label="分點統計區間">
+          <button class="seg-btn active" data-window="1" type="button">單日</button>
+          <button class="seg-btn" data-window="5" type="button">近 5 日</button>
+          <button class="seg-btn" data-window="10" type="button">近 10 日</button>
+          <button class="seg-btn" data-window="20" type="button">近 20 日</button>
+        </div>
+        <div class="filter-row" id="brokerFilterBar">
+          <button class="pill-btn active" data-filter="all" type="button">全部</button>
+          <button class="pill-btn" data-filter="foreign" type="button">外資</button>
+          <button class="pill-btn" data-filter="daytrade" type="button">隔日沖</button>
+          <button class="pill-btn" data-filter="gov" type="button">官股</button>
+          <button class="pill-btn" data-filter="abnormal" type="button">異常大量</button>
+          <button class="pill-btn" data-filter="custom" type="button">關注分點</button>
+        </div>
+        <div class="side-toggle" id="brokerSideBar">
+          <button class="side-btn active up" data-side="buy" type="button">買超前 15 大</button>
+          <button class="side-btn down" data-side="sell" type="button">賣超前 15 大</button>
+          <button class="side-btn" data-side="hoard" type="button">連買囤貨榜</button>
+        </div>
+        <div id="brokersContent" class="stack"></div>
+      </section>
+
+      <!-- 3. 三大法人 & 融資融券 -->
+      <section id="tab-institutional" class="tab-panel" aria-label="三大法人與融資融券">
+        <div id="institutionalContent" class="stack"></div>
+      </section>
+
+      <!-- 4. 每日下載與 CSV 匯入 -->
+      <section id="tab-import" class="tab-panel" aria-label="分點匯入管理">
+        <div id="importContent" class="stack"></div>
+      </section>
+
+      <!-- 5. 自選股與設定 -->
+      <section id="tab-settings" class="tab-panel" aria-label="自選與設定">
+        <div id="settingsContent" class="stack"></div>
+      </section>
+    </main>
+
+    <!-- 底部導覽列 -->
+    <nav class="bottom-nav" aria-label="主要導覽">
+      <button class="nav-item active" data-tab="overview" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        <span>總覽</span>
+      </button>
+      <button class="nav-item" data-tab="brokers" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 20h18"/><path d="M7 16V9"/><path d="M12 16V4"/><path d="M17 16v-5"/></svg>
+        <span>分點</span>
+      </button>
+      <button class="nav-item" data-tab="institutional" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+        <span>法人資券</span>
+      </button>
+      <button class="nav-item" data-tab="import" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>
+        <span>匯入</span>
+      </button>
+      <button class="nav-item" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>自選</span>
+      </button>
+    </nav>
+
+    <!-- 分點詳情底部抽屜 -->
+    <div id="brokerDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="drawer-sheet">
+        <div class="drawer-handle"></div>
+        <div id="brokerDrawerBody"></div>
+      </div>
+    </div>
+
+    <!-- 輕量提示吐司 -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
