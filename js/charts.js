@@ -281,62 +281,46 @@ export function renderBrokerHistoryChart(history) {
 }
 
 /**
- * 股價轉折點台股 K 線圖（支援 MA5/10/20、布林通道 BB(20,2) 主圖疊加，以及 VOL / KD / MACD / RSI 副圖切換）
+ * 乾淨台股日 K 線型態圖（無技術指標，純紅綠 K 棒＋成交量＋K 線型態直接標示，點擊任一根 K 棒看解讀）
  */
-export function renderTurningPointsChart(indicatorRows, turningPoints = [], selectedDate = null, options = {}) {
-  if (!indicatorRows || indicatorRows.length < 2) {
+export function renderTurningPointsChart(patternRows, selectedDate = null) {
+  if (!patternRows || patternRows.length < 2) {
     return '<div class="empty-chart">尚無足夠日行情資料繪製 K 線圖</div>';
   }
 
-  const overlay = options.overlay || 'ma';   // 'ma' | 'bb' | 'both'
-  const subChart = options.subChart || 'vol'; // 'vol' | 'kd' | 'macd' | 'rsi'
-
-  const data = indicatorRows.slice(-37);
+  const data = patternRows.slice(-28);
   const W = 560;
-  const H = 266;
+  const H = 256;
   const padL = 46;
   const padR = 14;
-  const padT = 26;
-  const priceBottom = 176;
-  const subTop = 188;
-  const subBottom = 244;
+  const padT = 28;
+  const priceBottom = 180;
+  const volTop = 192;
+  const volBottom = 234;
   const plotW = W - padL - padR;
   const priceH = priceBottom - padT;
-  const subH = subBottom - subTop;
+  const volH = volBottom - volTop;
 
-  // 若開啟布林通道，價格上下界需納入上下軌
-  const priceCandidatesLow = data.map((d) => d.low);
-  const priceCandidatesHigh = data.map((d) => d.high);
-  if (overlay === 'bb' || overlay === 'both') {
-    data.forEach((d) => {
-      if (d.bbLower !== null) priceCandidatesLow.push(d.bbLower);
-      if (d.bbUpper !== null) priceCandidatesHigh.push(d.bbUpper);
-    });
-  }
-
-  const rawMin = Math.min(...priceCandidatesLow);
-  const rawMax = Math.max(...priceCandidatesHigh);
-  const padSpan = Math.max(5, (rawMax - rawMin) * 0.12);
+  const rawMin = Math.min(...data.map((d) => d.low));
+  const rawMax = Math.max(...data.map((d) => d.high));
+  const padSpan = Math.max(5, (rawMax - rawMin) * 0.16);
   const minP = rawMin - padSpan;
   const maxP = rawMax + padSpan;
   const pSpan = Math.max(1, maxP - minP);
 
+  const maxVol = Math.max(10, ...data.map((d) => d.volumeLots || 0));
   const step = plotW / Math.max(1, data.length);
-  const bodyW = Math.max(4, Math.min(11, step * 0.62));
+  const bodyW = Math.max(5, Math.min(12, step * 0.62));
   const yOfPrice = (p) => padT + priceH - ((p - minP) / pSpan) * priceH;
-
-  const tpMap = new Map(turningPoints.map((tp) => [tp.date, tp]));
-  const coordByDate = new Map();
 
   let highlightSvg = '';
   let candlesSvg = '';
+  let volsSvg = '';
   let labelsSvg = '';
-  const ma5Pts = [];
-  const ma10Pts = [];
-  const ma20Pts = [];
-  const bbUpPts = [];
-  const bbLoPts = [];
-  const bbMidPts = [];
+  let patternTagsSvg = '';
+
+  let lastTopTagX = -999;
+  let lastBotTagX = -999;
 
   data.forEach((d, idx) => {
     const cx = padL + step * idx + step / 2;
@@ -345,38 +329,54 @@ export function renderTurningPointsChart(indicatorRows, turningPoints = [], sele
     const yHigh = yOfPrice(d.high);
     const yLow = yOfPrice(d.low);
 
+    const isDoji = d.pattern?.color === 'neutral';
     const isUp = d.close > d.open || (d.close === d.open && (Number(d.change) || 0) >= 0);
-    const color = isUp ? 'var(--up)' : 'var(--down)';
-    coordByDate.set(d.date, { x: cx, yHigh, yLow, yClose, close: d.close, color });
+    const color = isDoji ? 'var(--text-muted)' : isUp ? 'var(--up)' : 'var(--down)';
+    const isSel = d.date === selectedDate;
 
-    if (d.date === selectedDate) {
-      const colW = Math.max(bodyW + 6, step * 0.9);
+    if (isSel) {
+      const colW = Math.max(bodyW + 6, step * 0.92);
       highlightSvg += `
-        <rect x="${(cx - colW / 2).toFixed(1)}" y="${padT - 6}" width="${colW.toFixed(1)}" height="${(subBottom - padT + 8).toFixed(1)}" rx="3" fill="${color}" opacity="0.09"/>
-        <line x1="${cx.toFixed(1)}" y1="${padT - 6}" x2="${cx.toFixed(1)}" y2="${subBottom + 2}" stroke="${color}" stroke-width="1" stroke-dasharray="3 2" opacity="0.55"/>
+        <rect x="${(cx - colW / 2).toFixed(1)}" y="${padT - 8}" width="${colW.toFixed(1)}" height="${(volBottom - padT + 10).toFixed(1)}" rx="3" fill="${color}" opacity="0.11"/>
+        <line x1="${cx.toFixed(1)}" y1="${padT - 8}" x2="${cx.toFixed(1)}" y2="${volBottom + 2}" stroke="${color}" stroke-width="1" stroke-dasharray="3 2" opacity="0.6"/>
       `;
     }
 
     const bodyTop = Math.min(yOpen, yClose);
-    const bodyH = Math.max(1.8, Math.abs(yClose - yOpen));
-    const tp = tpMap.get(d.date);
-    const clickAttr = tp ? `class="tp-marker" data-tp-date="${esc(d.date)}" style="cursor:pointer;"` : '';
+    const bodyH = Math.max(2, Math.abs(yClose - yOpen));
 
     candlesSvg += `
-      <g ${clickAttr}>
-        <line x1="${cx.toFixed(1)}" y1="${yHigh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yLow.toFixed(1)}" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>
-        <rect x="${(cx - bodyW / 2).toFixed(1)}" y="${bodyTop.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bodyH.toFixed(1)}" rx="0.8" fill="${color}"/>
-        <title>${esc(d.date)} 開:${d.open} 高:${d.high} 低:${d.low} 收:${d.close} 量:${Math.round(d.volumeLots)}張</title>
+      <g class="k-candle" data-k-date="${esc(d.date)}" style="cursor:pointer;">
+        <rect x="${(cx - step / 2).toFixed(1)}" y="${padT - 6}" width="${step.toFixed(1)}" height="${(volBottom - padT + 10).toFixed(1)}" fill="transparent"/>
+        <line x1="${cx.toFixed(1)}" y1="${yHigh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yLow.toFixed(1)}" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/>
+        <rect x="${(cx - bodyW / 2).toFixed(1)}" y="${bodyTop.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bodyH.toFixed(1)}" rx="0.9" fill="${color}"/>
+        <title>${esc(d.date)} ${esc(d.pattern?.name || '')} 開:${d.open} 高:${d.high} 低:${d.low} 收:${d.close}</title>
       </g>
     `;
 
-    if (d.ma5 !== null) ma5Pts.push(`${cx.toFixed(1)},${yOfPrice(d.ma5).toFixed(1)}`);
-    if (d.ma10 !== null) ma10Pts.push(`${cx.toFixed(1)},${yOfPrice(d.ma10).toFixed(1)}`);
-    if (d.ma20 !== null) ma20Pts.push(`${cx.toFixed(1)},${yOfPrice(d.ma20).toFixed(1)}`);
-    if (d.bbUpper !== null && d.bbLower !== null) {
-      bbUpPts.push({ x: cx, y: yOfPrice(d.bbUpper) });
-      bbLoPts.push({ x: cx, y: yOfPrice(d.bbLower) });
-      bbMidPts.push(`${cx.toFixed(1)},${yOfPrice(d.bbMid).toFixed(1)}`);
+    // 成交量柱
+    const vh = Math.max(1.2, ((d.volumeLots || 0) / maxVol) * volH);
+    volsSvg += `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${(volBottom - vh).toFixed(1)}" width="${bodyW.toFixed(1)}" height="${vh.toFixed(1)}" rx="0.8" fill="${color}" opacity="0.46"/>`;
+
+    // K 線型態標籤：選中K棒一律顯示；其餘顯著型態避開文字重疊顯示
+    const pat = d.pattern;
+    if (pat && (isSel || pat.notable)) {
+      const placeBottom =
+        pat.id.includes('hammer') && !pat.id.includes('inv') ||
+        pat.id === 'dragonfly_doji' ||
+        pat.id === 'shaved_head_red';
+      const minGap = 44;
+      const canPlace = isSel || (placeBottom ? cx - lastBotTagX >= minGap : cx - lastTopTagX >= minGap);
+
+      if (canPlace) {
+        if (placeBottom) lastBotTagX = cx;
+        else lastTopTagX = cx;
+
+        const tagY = placeBottom ? Math.min(priceBottom - 2, yLow + 14) : Math.max(13, yHigh - 6);
+        const anchor = cx < padL + 36 ? 'start' : cx > W - padR - 36 ? 'end' : 'middle';
+        const weight = isSel ? '800' : '700';
+        patternTagsSvg += `<text x="${cx.toFixed(1)}" y="${tagY.toFixed(1)}" text-anchor="${anchor}" class="chart-axis k-candle" data-k-date="${esc(d.date)}" style="cursor:pointer;font-weight:${weight};fill:${color};">${esc(pat.short)}</text>`;
+      }
     }
 
     if (idx === 0 || idx === Math.floor(data.length / 2) || idx === data.length - 1) {
@@ -384,137 +384,102 @@ export function renderTurningPointsChart(indicatorRows, turningPoints = [], sele
     }
   });
 
-  // 主圖疊加層：布林通道與均線
-  let overlaySvg = '';
-  if ((overlay === 'bb' || overlay === 'both') && bbUpPts.length >= 2) {
-    const poly = [
-      ...bbUpPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`),
-      ...[...bbLoPts].reverse().map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    ].join(' ');
-    overlaySvg += `<polygon points="${poly}" fill="var(--foreign)" opacity="0.08"/>`;
-    overlaySvg += `<polyline points="${bbUpPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.8"/>`;
-    overlaySvg += `<polyline points="${bbLoPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.8"/>`;
-    overlaySvg += `<polyline points="${bbMidPts.join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.2" opacity="0.55"/>`;
-  }
-  if (overlay === 'ma' || overlay === 'both') {
-    if (ma20Pts.length >= 2) overlaySvg += `<polyline points="${ma20Pts.join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.35" opacity="0.85" stroke-linejoin="round"/>`;
-    if (ma10Pts.length >= 2) overlaySvg += `<polyline points="${ma10Pts.join(' ')}" fill="none" stroke="var(--margin-line)" stroke-width="1.25" opacity="0.85" stroke-linejoin="round"/>`;
-    if (ma5Pts.length >= 2) overlaySvg += `<polyline points="${ma5Pts.join(' ')}" fill="none" stroke="var(--trust)" stroke-width="1.35" opacity="0.92" stroke-linejoin="round"/>`;
-  }
-
-  // 副圖繪製：VOL / KD / MACD / RSI
-  let subSvg = '';
-  if (subChart === 'vol') {
-    const maxVol = Math.max(10, ...data.map((d) => d.volumeLots));
-    subSvg += `<text x="${padL - 5}" y="${subTop + 8}" text-anchor="end" class="chart-axis">${Math.round(maxVol).toLocaleString()}</text>`;
-    subSvg += `<text x="${padL - 5}" y="${subBottom}" text-anchor="end" class="chart-axis">量</text>`;
-    data.forEach((d, idx) => {
-      const cx = padL + step * idx + step / 2;
-      const color = coordByDate.get(d.date).color;
-      const vh = Math.max(1.2, (d.volumeLots / maxVol) * subH);
-      subSvg += `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${(subBottom - vh).toFixed(1)}" width="${bodyW.toFixed(1)}" height="${vh.toFixed(1)}" rx="0.8" fill="${color}" opacity="0.5"/>`;
-    });
-  } else if (subChart === 'kd') {
-    const yOf = (v) => subBottom - (Math.max(0, Math.min(100, v)) / 100) * subH;
-    const y80 = yOf(80);
-    const y20 = yOf(20);
-    subSvg += `<line x1="${padL}" y1="${y80.toFixed(1)}" x2="${W - padR}" y2="${y80.toFixed(1)}" class="chart-grid"/>`;
-    subSvg += `<line x1="${padL}" y1="${y20.toFixed(1)}" x2="${W - padR}" y2="${y20.toFixed(1)}" class="chart-grid"/>`;
-    subSvg += `<text x="${padL - 5}" y="${y80 + 3}" text-anchor="end" class="chart-axis">80</text>`;
-    subSvg += `<text x="${padL - 5}" y="${y20 + 3}" text-anchor="end" class="chart-axis">20</text>`;
-    const kPts = [];
-    const dPts = [];
-    data.forEach((d, idx) => {
-      const cx = padL + step * idx + step / 2;
-      if (d.k !== null) kPts.push(`${cx.toFixed(1)},${yOf(d.k).toFixed(1)}`);
-      if (d.d !== null) dPts.push(`${cx.toFixed(1)},${yOf(d.d).toFixed(1)}`);
-    });
-    if (kPts.length >= 2) subSvg += `<polyline points="${kPts.join(' ')}" fill="none" stroke="var(--up)" stroke-width="1.6" stroke-linejoin="round"/>`;
-    if (dPts.length >= 2) subSvg += `<polyline points="${dPts.join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.5" stroke-linejoin="round"/>`;
-  } else if (subChart === 'macd') {
-    const vals = data.flatMap((d) => [d.dif || 0, d.dea || 0, d.osc || 0]);
-    const maxAbs = Math.max(2, ...vals.map((v) => Math.abs(v))) * 1.15;
-    const zeroY = subTop + subH / 2;
-    const yOf = (v) => zeroY - (v / maxAbs) * (subH / 2);
-    subSvg += `<line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${W - padR}" y2="${zeroY.toFixed(1)}" class="chart-zero"/>`;
-    subSvg += `<text x="${padL - 5}" y="${subTop + 6}" text-anchor="end" class="chart-axis">+${Math.round(maxAbs)}</text>`;
-    subSvg += `<text x="${padL - 5}" y="${subBottom}" text-anchor="end" class="chart-axis">-${Math.round(maxAbs)}</text>`;
-    const difPts = [];
-    const deaPts = [];
-    data.forEach((d, idx) => {
-      const cx = padL + step * idx + step / 2;
-      const osc = d.osc || 0;
-      const bh = (Math.abs(osc) / maxAbs) * (subH / 2);
-      const by = osc >= 0 ? zeroY - bh : zeroY;
-      subSvg += `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${by.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${Math.max(1, bh).toFixed(1)}" rx="0.8" fill="${osc >= 0 ? 'var(--up)' : 'var(--down)'}" opacity="0.55"/>`;
-      difPts.push(`${cx.toFixed(1)},${yOf(d.dif || 0).toFixed(1)}`);
-      deaPts.push(`${cx.toFixed(1)},${yOf(d.dea || 0).toFixed(1)}`);
-    });
-    if (difPts.length >= 2) subSvg += `<polyline points="${difPts.join(' ')}" fill="none" stroke="var(--trust)" stroke-width="1.5" stroke-linejoin="round"/>`;
-    if (deaPts.length >= 2) subSvg += `<polyline points="${deaPts.join(' ')}" fill="none" stroke="var(--foreign)" stroke-width="1.4" stroke-linejoin="round"/>`;
-  } else if (subChart === 'rsi') {
-    const yOf = (v) => subBottom - (Math.max(0, Math.min(100, v)) / 100) * subH;
-    const y70 = yOf(70);
-    const y30 = yOf(30);
-    subSvg += `<line x1="${padL}" y1="${y70.toFixed(1)}" x2="${W - padR}" y2="${y70.toFixed(1)}" class="chart-grid"/>`;
-    subSvg += `<line x1="${padL}" y1="${y30.toFixed(1)}" x2="${W - padR}" y2="${y30.toFixed(1)}" class="chart-grid"/>`;
-    subSvg += `<text x="${padL - 5}" y="${y70 + 3}" text-anchor="end" class="chart-axis">70</text>`;
-    subSvg += `<text x="${padL - 5}" y="${y30 + 3}" text-anchor="end" class="chart-axis">30</text>`;
-    const r6Pts = [];
-    const r12Pts = [];
-    data.forEach((d, idx) => {
-      const cx = padL + step * idx + step / 2;
-      if (d.rsi6 !== null) r6Pts.push(`${cx.toFixed(1)},${yOf(d.rsi6).toFixed(1)}`);
-      if (d.rsi12 !== null) r12Pts.push(`${cx.toFixed(1)},${yOf(d.rsi12).toFixed(1)}`);
-    });
-    if (r6Pts.length >= 2) subSvg += `<polyline points="${r6Pts.join(' ')}" fill="none" stroke="var(--up)" stroke-width="1.6" stroke-linejoin="round"/>`;
-    if (r12Pts.length >= 2) subSvg += `<polyline points="${r12Pts.join(' ')}" fill="none" stroke="var(--margin-line)" stroke-width="1.45" stroke-linejoin="round"/>`;
-  }
-
-  // 轉折點 ▲ / ▼ 箭頭與日期標記
-  let markersSvg = '';
-  for (const tp of turningPoints) {
-    const c = coordByDate.get(tp.date);
-    if (!c) continue;
-    const isSel = tp.date === selectedDate;
-    const isLow = tp.type === 'low';
-    const color = isLow ? 'var(--up)' : 'var(--down)';
-    const triY = isLow ? Math.min(priceBottom - 6, c.yLow + 9) : Math.max(padT + 2, c.yHigh - 9);
-    const triPts = isLow
-      ? `${c.x.toFixed(1)},${(triY - 5).toFixed(1)} ${(c.x - 5).toFixed(1)},${(triY + 4).toFixed(1)} ${(c.x + 5).toFixed(1)},${(triY + 4).toFixed(1)}`
-      : `${c.x.toFixed(1)},${(triY + 5).toFixed(1)} ${(c.x - 5).toFixed(1)},${(triY - 4).toFixed(1)} ${(c.x + 5).toFixed(1)},${(triY - 4).toFixed(1)}`;
-    const lblY = isLow ? Math.min(priceBottom + 7, triY + 13) : Math.max(12, triY - 7);
-
-    markersSvg += `
-      <g class="tp-marker" data-tp-date="${esc(tp.date)}" style="cursor:pointer;">
-        ${isSel ? `<circle cx="${c.x.toFixed(1)}" cy="${triY.toFixed(1)}" r="8.5" fill="none" stroke="${color}" stroke-width="1.6" opacity="0.8"/>` : ''}
-        <polygon points="${triPts}" fill="${color}"/>
-        <text x="${c.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" class="chart-axis" style="font-weight:700;fill:${color};">${esc(shortDate(tp.date))}</text>
-        <title>${esc(tp.date)} ${esc(tp.label)} 收盤 ${tp.close}</title>
-      </g>
-    `;
-  }
-
   const midP = (maxP + minP) / 2;
 
   return `
-    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="股價轉折點 K 線與技術指標圖">
+    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="台股 K 線型態圖">
       <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="chart-grid"/>
       <line x1="${padL}" y1="${(padT + priceH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + priceH / 2).toFixed(1)}" class="chart-grid"/>
       <line x1="${padL}" y1="${priceBottom}" x2="${W - padR}" y2="${priceBottom}" class="chart-zero"/>
+      <line x1="${padL}" y1="${volBottom}" x2="${W - padR}" y2="${volBottom}" class="chart-grid"/>
+
       <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="chart-axis">${Math.round(maxP).toLocaleString()}</text>
       <text x="${padL - 5}" y="${(padT + priceH / 2 + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${Math.round(midP).toLocaleString()}</text>
       <text x="${padL - 5}" y="${priceBottom + 3}" text-anchor="end" class="chart-axis">${Math.round(minP).toLocaleString()}</text>
-      <line x1="${padL}" y1="${subBottom}" x2="${W - padR}" y2="${subBottom}" class="chart-grid"/>
+      <text x="${padL - 5}" y="${volTop + 8}" text-anchor="end" class="chart-axis">${Math.round(maxVol).toLocaleString()}</text>
+      <text x="${padL - 5}" y="${volBottom}" text-anchor="end" class="chart-axis">量</text>
 
       ${highlightSvg}
-      ${overlaySvg}
       ${candlesSvg}
-      ${subSvg}
-      ${markersSvg}
+      ${volsSvg}
+      ${patternTagsSvg}
       ${labelsSvg}
     </svg>
   `;
+}
+
+/**
+ * 單根 K 線開高低收結構示意圖（對照最高價／收盤價／開盤價／最低價）
+ */
+export function renderCandleAnatomySvg(bar) {
+  const close = Number(bar?.close) || 0;
+  const open = Number(bar?.open) > 0 ? Number(bar.open) : close;
+  const high = Math.max(Number(bar?.high) > 0 ? Number(bar.high) : close, open, close);
+  const low = Math.min(Number(bar?.low) > 0 ? Number(bar.low) : close, open, close);
+  const isDoji = bar?.pattern?.color === 'neutral';
+  const isRed = close >= open;
+  const color = isDoji ? 'var(--text-muted)' : isRed ? 'var(--up)' : 'var(--down)';
+
+  const W = 136;
+  const H = 112;
+  const top = 14;
+  const bot = 98;
+  const span = Math.max(0.01, high - low);
+  const yOf = (p) => (high === low ? (top + bot) / 2 : bot - ((p - low) / span) * (bot - top));
+
+  const cx = 32;
+  const bw = 20;
+  const yH = yOf(high);
+  const yL = yOf(low);
+  const yO = yOf(open);
+  const yC = yOf(close);
+  const bTop = Math.min(yO, yC);
+  const bH = Math.max(2.5, Math.abs(yC - yO));
+
+  // 右側 4 個價位標註（最高 / 實體上緣 / 實體下緣 / 最低）
+  const topBodyLabel = isRed ? `收 ${close}` : `開 ${open}`;
+  const botBodyLabel = isRed ? `開 ${open}` : `收 ${close}`;
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" width="128" height="106" style="flex-shrink:0;display:block;" aria-label="K線結構圖">
+      <line x1="${cx}" y1="${yH.toFixed(1)}" x2="${cx}" y2="${yL.toFixed(1)}" stroke="${color}" stroke-width="2.4" stroke-linecap="round"/>
+      <rect x="${cx - bw / 2}" y="${bTop.toFixed(1)}" width="${bw}" height="${bH.toFixed(1)}" rx="1.5" fill="${color}"/>
+      <text x="54" y="18" class="chart-axis" style="fill:var(--text-muted);">高 ${high}</text>
+      <text x="54" y="44" class="chart-axis" style="font-weight:700;fill:${color};">${topBodyLabel}</text>
+      <text x="54" y="70" class="chart-axis" style="font-weight:700;fill:${color};">${botBodyLabel}</text>
+      <text x="54" y="96" class="chart-axis" style="fill:var(--text-muted);">低 ${low}</text>
+    </svg>
+  `;
+}
+
+/**
+ * 16 種 K 線型態圖鑑用的迷你型態圖示
+ */
+export function renderPatternIconSvg(item) {
+  const [o, c, h, l] = item.sample; // 0..100 座標
+  const color = item.color === 'up' ? 'var(--up)' : item.color === 'down' ? 'var(--down)' : 'var(--text)';
+  const y = (v) => 34 - (v / 100) * 30;
+  const yO = y(o);
+  const yC = y(c);
+  const yH = y(h);
+  const yL = y(l);
+
+  if (item.id === 'four_price_doji') {
+    return `<svg viewBox="0 0 28 38" width="24" height="34" style="flex-shrink:0;"><line x1="4" y1="19" x2="24" y2="19" stroke="${color}" stroke-width="2" stroke-linecap="round"/></svg>`;
+  }
+  if (item.color === 'neutral' || o === c) {
+    return `<svg viewBox="0 0 28 38" width="24" height="34" style="flex-shrink:0;">
+      <line x1="14" y1="${yH.toFixed(1)}" x2="14" y2="${yL.toFixed(1)}" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>
+      <line x1="5" y1="${yO.toFixed(1)}" x2="23" y2="${yO.toFixed(1)}" stroke="${color}" stroke-width="2" stroke-linecap="round"/>
+    </svg>`;
+  }
+
+  const bTop = Math.min(yO, yC);
+  const bH = Math.max(3, Math.abs(yC - yO));
+  return `<svg viewBox="0 0 28 38" width="24" height="34" style="flex-shrink:0;">
+    <line x1="14" y1="${yH.toFixed(1)}" x2="14" y2="${yL.toFixed(1)}" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>
+    <rect x="8" y="${bTop.toFixed(1)}" width="12" height="${bH.toFixed(1)}" rx="1" fill="${color}"/>
+  </svg>`;
 }
 
 /**

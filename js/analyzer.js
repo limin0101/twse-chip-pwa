@@ -734,143 +734,97 @@ export function analyzeTurningPointBrokers(prices = [], brokerDays = [], options
 }
 
 /**
- * 計算台股常用日 K 技術分析指標：
- * - MA5, MA10, MA20
- * - 布林通道 BB(20, 2)：upper / mid / lower
- * - KD(9, 3, 3)：RSV / K / D
- * - MACD(12, 26, 9)：DIF / DEA / OSC
- * - RSI(6, 12)
+ * 16 種常見台股 K 線型態圖鑑（對應：上下影線／光頭／光腳／錘子／倒錘／大陽大陰／一字／T字／倒T／十字）
  */
-export function computeTechnicalIndicators(prices = []) {
-  const sorted = [...prices]
-    .filter((p) => p && p.date && Number(p.close) > 0)
-    .sort((a, b) => a.date.localeCompare(b.date));
+export const CANDLESTICK_GUIDE = [
+  { id: 'marubozu_red', name: '無上下影線紅K（大陽線）', short: '大陽線', color: 'up', tone: '偏多強勢', desc: '開盤即最低、一路買盤推升至最高點收盤，多方氣勢最強。', sample: [10, 90, 90, 10] },
+  { id: 'hammer_red', name: '長下影線紅K（錘子紅K）', short: '錘子紅K', color: 'up', tone: '止跌偏多', desc: '盤中一度下殺但低檔承接強勁反紅，出現在低檔常見止跌反轉訊號。', sample: [70, 92, 95, 10] },
+  { id: 'inv_hammer_red', name: '長上影線紅K（倒錘紅K）', short: '倒錘紅K', color: 'up', tone: '上檔遇壓', desc: '盤中衝高但遭獲利賣壓拉回，高檔出現需留意上方反壓。', sample: [10, 32, 94, 8] },
+  { id: 'shaved_head_red', name: '下影線紅K（光頭紅K）', short: '光頭紅K', color: 'up', tone: '低檔有撐', desc: '盤中先跌後漲並收在最高點，買盤力道一路延續至尾盤。', sample: [45, 90, 90, 15] },
+  { id: 'shaved_bottom_red', name: '上影線紅K（光腳紅K）', short: '光腳紅K', color: 'up', tone: '多方偏強', desc: '開盤即最低點往上攻，雖遇高檔調節但仍守住紅K漲勢。', sample: [14, 58, 90, 14] },
+  { id: 'spinning_red', name: '上下影線紅K', short: '紅K', color: 'up', tone: '多空拉鋸', desc: '盤中上下震盪、多空來回交戰，最終由多方小幅勝出收紅。', sample: [35, 68, 88, 16] },
 
-  const n = sorted.length;
-  if (n === 0) return [];
+  { id: 'marubozu_green', name: '無上下影線黑K（大陰線）', short: '大陰線', color: 'down', tone: '偏空強勢', desc: '開盤即最高、一路壓低收在最低點，空方賣壓最強。', sample: [90, 10, 90, 10] },
+  { id: 'hammer_green', name: '長下影線黑K（錘子黑K）', short: '錘子黑K', color: 'down', tone: '低檔試撐', desc: '雖收黑但下方留長影線，代表低檔開始出現逢低買盤承接。', sample: [92, 70, 95, 10] },
+  { id: 'inv_hammer_green', name: '長上影線黑K（倒錘黑K）', short: '倒錘黑K', color: 'down', tone: '轉弱警訊', desc: '盤中上攻失敗遭大量賣壓打落收黑，高檔出現常為轉弱警訊。', sample: [32, 10, 94, 8] },
+  { id: 'shaved_head_green', name: '下影線黑K（光頭黑K）', short: '光頭黑K', color: 'down', tone: '空勢收斂', desc: '開高走低但尾盤有撐、收盤高於最低價，下殺力道略有減緩。', sample: [90, 45, 90, 15] },
+  { id: 'shaved_bottom_green', name: '上影線黑K（光腳黑K）', short: '光腳黑K', color: 'down', tone: '空方偏強', desc: '盤中先拉高後一路下殺並收在最低點，空方力道延續至尾盤。', sample: [58, 14, 90, 14] },
+  { id: 'spinning_green', name: '上下影線黑K', short: '黑K', color: 'down', tone: '多空拉鋸', desc: '盤中多空交戰拉鋸，最終由空方勝出收黑。', sample: [68, 35, 88, 16] },
 
-  const rows = sorted.map((p) => {
-    const close = Number(p.close);
-    const open = Number(p.open) > 0 ? Number(p.open) : close;
-    const high = Math.max(Number(p.high) > 0 ? Number(p.high) : close, open, close);
-    const low = Math.min(Number(p.low) > 0 ? Number(p.low) : close, open, close);
-    return {
-      ...p,
-      open,
-      high,
-      low,
-      close,
-      volumeLots: Number(p.volumeLots) || 0,
-      ma5: null,
-      ma10: null,
-      ma20: null,
-      bbUpper: null,
-      bbMid: null,
-      bbLower: null,
-      k: null,
-      d: null,
-      dif: null,
-      dea: null,
-      osc: null,
-      rsi6: null,
-      rsi12: null
-    };
-  });
+  { id: 'four_price_doji', name: '一字線', short: '一字線', color: 'neutral', tone: '極端一致', desc: '開高低收幾乎相同（常見漲停或跌停鎖死），單邊趨勢極強。', sample: [50, 50, 50, 50] },
+  { id: 'dragonfly_doji', name: 'T字線', short: 'T字線', color: 'up', tone: '強力止跌', desc: '開收同在最高點且留長下影線，低檔買盤極強，常見波段止跌訊號。', sample: [86, 86, 88, 12] },
+  { id: 'gravestone_doji', name: '倒T字線', short: '倒T字線', color: 'down', tone: '高檔反壓', desc: '開收同在最低點且留長上影線，拉高全數回吐，高檔慎防反轉。', sample: [14, 14, 88, 12] },
+  { id: 'doji', name: '十字線', short: '十字線', color: 'neutral', tone: '變盤前兆', desc: '開盤與收盤幾乎相等且上下有影線，多空力道均衡，波段高低點常為變盤訊號。', sample: [50, 50, 88, 12] }
+];
 
-  // 1. MA5 / MA10 / MA20 & Bollinger Bands (20, 2)
-  for (let i = 0; i < n; i++) {
-    const avg = (period) => {
-      if (i + 1 < period) return null;
-      let s = 0;
-      for (let j = i - period + 1; j <= i; j++) s += rows[j].close;
-      return +(s / period).toFixed(2);
-    };
-    rows[i].ma5 = avg(5);
-    rows[i].ma10 = avg(10);
-    rows[i].ma20 = avg(20);
+const GUIDE_MAP = new Map(CANDLESTICK_GUIDE.map((g) => [g.id, g]));
 
-    if (i + 1 >= 20) {
-      const mean = rows[i].ma20;
-      let sq = 0;
-      for (let j = i - 19; j <= i; j++) {
-        const diff = rows[j].close - mean;
-        sq += diff * diff;
-      }
-      const std = Math.sqrt(sq / 20);
-      rows[i].bbMid = mean;
-      rows[i].bbUpper = +(mean + 2 * std).toFixed(2);
-      rows[i].bbLower = +(mean - 2 * std).toFixed(2);
-    }
+/**
+ * 辨識單根日 K 棒屬於 16 種型態中的哪一種，並標記是否值得在 K 線圖上主動顯示標籤
+ */
+export function classifyCandlestickPattern(bar) {
+  const close = Number(bar?.close) || 0;
+  const open = Number(bar?.open) > 0 ? Number(bar.open) : close;
+  const high = Math.max(Number(bar?.high) > 0 ? Number(bar.high) : close, open, close);
+  const low = Math.min(Number(bar?.low) > 0 ? Number(bar.low) : close, open, close);
+
+  const range = high - low;
+  const body = Math.abs(close - open);
+  const upperShadow = high - Math.max(open, close);
+  const lowerShadow = Math.min(open, close) - low;
+  const bodyPctOfPrice = close > 0 ? (body / close) * 100 : 0;
+
+  // 1. 一字線（全天幾乎無波動）
+  if (range <= close * 0.001) {
+    return { ...GUIDE_MAP.get('four_price_doji'), notable: true };
   }
 
-  // 2. KD(9, 3, 3)
-  let prevK = 50;
-  let prevD = 50;
-  for (let i = 0; i < n; i++) {
-    const start = Math.max(0, i - 8);
-    let lowest = Infinity;
-    let highest = -Infinity;
-    for (let j = start; j <= i; j++) {
-      if (rows[j].low < lowest) lowest = rows[j].low;
-      if (rows[j].high > highest) highest = rows[j].high;
+  const bodyRatio = body / range;
+  const upperRatio = upperShadow / range;
+  const lowerRatio = lowerShadow / range;
+
+  // 2. 十字／T字／倒T字系列（實體極小：佔整根振幅 < 10% 且實體跌幅/漲幅 < 0.35%）
+  if (bodyRatio <= 0.1 || bodyPctOfPrice <= 0.3) {
+    if (lowerRatio >= 0.55 && upperRatio <= 0.18) {
+      return { ...GUIDE_MAP.get('dragonfly_doji'), notable: true };
     }
-    const rsv = highest > lowest ? ((rows[i].close - lowest) / (highest - lowest)) * 100 : 50;
-    const k = (2 / 3) * prevK + (1 / 3) * rsv;
-    const d = (2 / 3) * prevD + (1 / 3) * k;
-    rows[i].k = +k.toFixed(1);
-    rows[i].d = +d.toFixed(1);
-    prevK = k;
-    prevD = d;
+    if (upperRatio >= 0.55 && lowerRatio <= 0.18) {
+      return { ...GUIDE_MAP.get('gravestone_doji'), notable: true };
+    }
+    return { ...GUIDE_MAP.get('doji'), notable: true };
   }
 
-  // 3. MACD(12, 26, 9)
-  let ema12 = rows[0].close;
-  let ema26 = rows[0].close;
-  let dea = 0;
-  const a12 = 2 / 13;
-  const a26 = 2 / 27;
-  const a9 = 2 / 10;
-  for (let i = 0; i < n; i++) {
-    if (i > 0) {
-      ema12 = rows[i].close * a12 + ema12 * (1 - a12);
-      ema26 = rows[i].close * a26 + ema26 * (1 - a26);
-    }
-    const dif = ema12 - ema26;
-    dea = i === 0 ? dif : dif * a9 + dea * (1 - a9);
-    const osc = dif - dea;
-    rows[i].dif = +dif.toFixed(2);
-    rows[i].dea = +dea.toFixed(2);
-    rows[i].osc = +osc.toFixed(2);
+  const isRed = close > open;
+  const noUpper = upperRatio <= 0.08;
+  const noLower = lowerRatio <= 0.08;
+
+  // 3. 無上下影線（大陽線 / 大陰線）
+  if (noUpper && noLower) {
+    return { ...GUIDE_MAP.get(isRed ? 'marubozu_red' : 'marubozu_green'), notable: true };
   }
 
-  // 4. RSI(6) & RSI(12)（Wilder 平滑）
-  const calcRsiSeries = (period, key) => {
-    let avgGain = 0;
-    let avgLoss = 0;
-    for (let i = 1; i < n; i++) {
-      const ch = rows[i].close - rows[i - 1].close;
-      const gain = ch > 0 ? ch : 0;
-      const loss = ch < 0 ? -ch : 0;
-      if (i < period) {
-        avgGain += gain;
-        avgLoss += loss;
-      } else if (i === period) {
-        avgGain = (avgGain + gain) / period;
-        avgLoss = (avgLoss + loss) / period;
-        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-        rows[i][key] = +(100 - 100 / (1 + rs)).toFixed(1);
-      } else {
-        avgGain = (avgGain * (period - 1) + gain) / period;
-        avgLoss = (avgLoss * (period - 1) + loss) / period;
-        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-        rows[i][key] = +(100 - 100 / (1 + rs)).toFixed(1);
-      }
-    }
-  };
-  calcRsiSeries(6, 'rsi6');
-  calcRsiSeries(12, 'rsi12');
+  // 4. 長下影線（錘子紅K / 錘子黑K）：下影線 >= 實體 1.5 倍且佔整根 >= 48%
+  if (lowerShadow >= body * 1.5 && lowerRatio >= 0.48 && upperRatio <= 0.22) {
+    return { ...GUIDE_MAP.get(isRed ? 'hammer_red' : 'hammer_green'), notable: true };
+  }
 
-  return rows;
+  // 5. 長上影線（倒錘紅K / 倒錘黑K）：上影線 >= 實體 1.5 倍且佔整根 >= 48%
+  if (upperShadow >= body * 1.5 && upperRatio >= 0.48 && lowerRatio <= 0.22) {
+    return { ...GUIDE_MAP.get(isRed ? 'inv_hammer_red' : 'inv_hammer_green'), notable: true };
+  }
+
+  // 6. 光頭（僅下影線）
+  if (noUpper && !noLower) {
+    return { ...GUIDE_MAP.get(isRed ? 'shaved_head_red' : 'shaved_head_green'), notable: bodyPctOfPrice >= 1.5 || lowerRatio >= 0.3 };
+  }
+
+  // 7. 光腳（僅上影線）
+  if (!noUpper && noLower) {
+    return { ...GUIDE_MAP.get(isRed ? 'shaved_bottom_red' : 'shaved_bottom_green'), notable: bodyPctOfPrice >= 1.5 || upperRatio >= 0.3 };
+  }
+
+  // 8. 一般上下影線紅K / 黑K
+  return { ...GUIDE_MAP.get(isRed ? 'spinning_red' : 'spinning_green'), notable: false };
 }
 
 /**
