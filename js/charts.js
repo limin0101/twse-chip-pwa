@@ -483,9 +483,9 @@ export function renderPatternIconSvg(item) {
 }
 
 /**
- * 當日盤中分時走勢圖（09:00–13:30，含昨收基準線、VWAP 均價線、高低點價區帶、盤中轉折標記與 5 分鐘量能）
+ * 當日盤中分時走勢圖（09:00–13:30，左價位／右漲跌幅％，並在上下波動轉折點直接標示分點買賣資訊）
  */
-export function renderIntradayTurningChart(intra, dateStr = '') {
+export function renderIntradayTurningChart(intra, dateStr = '', selectedPivotId = null) {
   const bars = intra?.bars || [];
   if (bars.length < 2) {
     return `
@@ -496,13 +496,13 @@ export function renderIntradayTurningChart(intra, dateStr = '') {
   }
 
   const W = 560;
-  const H = 240;
-  const padL = 46;
-  const padR = 14;
-  const padT = 24;
-  const priceBottom = 166;
-  const volTop = 178;
-  const volBottom = 218;
+  const H = 294;
+  const padL = 44;
+  const padR = 46;
+  const padT = 46;
+  const priceBottom = 206;
+  const volTop = 218;
+  const volBottom = 270;
   const plotW = W - padL - padR;
   const priceH = priceBottom - padT;
   const volH = volBottom - volTop;
@@ -511,7 +511,7 @@ export function renderIntradayTurningChart(intra, dateStr = '') {
   const allP = [prevClose, ...bars.flatMap((b) => [b.h, b.l, b.c])];
   const rawMin = Math.min(...allP);
   const rawMax = Math.max(...allP);
-  const padP = Math.max(3, (rawMax - rawMin) * 0.16);
+  const padP = Math.max(4, (rawMax - rawMin) * 0.22);
   const minP = rawMin - padP;
   const maxP = rawMax + padP;
   const pSpan = Math.max(1, maxP - minP);
@@ -519,21 +519,17 @@ export function renderIntradayTurningChart(intra, dateStr = '') {
 
   const maxVol = Math.max(5, ...bars.map((b) => b.v || 0));
   const step = plotW / Math.max(1, bars.length - 1);
-  const barW = Math.max(3, Math.min(8, (plotW / Math.max(1, bars.length)) * 0.65));
+  const barW = Math.max(3, Math.min(7.5, (plotW / Math.max(1, bars.length)) * 0.65));
 
   const yPrev = yOfPrice(prevClose);
-  const yHighBandTop = yOfPrice(intra.dayHigh);
-  const yHighBandBot = yOfPrice(intra.highZoneMin);
-  const yLowBandTop = yOfPrice(intra.lowZoneMax);
-  const yLowBandBot = yOfPrice(intra.dayLow);
-
   const linePts = [];
   const vwapPts = [];
   let volsSvg = '';
-  let timeLabelsSvg = '';
+  let hourLinesSvg = '';
 
   const lastClose = bars[bars.length - 1].c;
   const dayColor = lastClose >= prevClose ? 'var(--up)' : 'var(--down)';
+  const seenHours = new Set();
 
   bars.forEach((b, idx) => {
     const cx = padL + step * idx;
@@ -543,63 +539,101 @@ export function renderIntradayTurningChart(intra, dateStr = '') {
 
     const vh = Math.max(1, ((b.v || 0) / maxVol) * volH);
     const barCol = b.c >= prevClose ? 'var(--up)' : 'var(--down)';
-    volsSvg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${(volBottom - vh).toFixed(1)}" width="${barW.toFixed(1)}" height="${vh.toFixed(1)}" rx="0.8" fill="${barCol}" opacity="0.48">
+    volsSvg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${(volBottom - vh).toFixed(1)}" width="${barW.toFixed(1)}" height="${vh.toFixed(1)}" rx="0.8" fill="${barCol}" opacity="0.52">
       <title>${esc(b.t)} 價:${b.c} 均:${b.vwap} 量:${Math.round(b.v)}張</title>
     </rect>`;
 
-    if (idx === 0 || idx === Math.floor(bars.length / 3) || idx === Math.floor((bars.length * 2) / 3) || idx === bars.length - 1) {
-      timeLabelsSvg += `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-axis">${esc(b.t)}</text>`;
+    const hr = b.t.slice(0, 2);
+    if (!seenHours.has(hr) && ['09', '10', '11', '12', '13'].includes(hr)) {
+      seenHours.add(hr);
+      hourLinesSvg += `<line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${volBottom}" class="chart-grid" opacity="0.55"/>`;
+      hourLinesSvg += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" class="chart-axis">${esc(hr)}</text>`;
     }
   });
 
   const areaD = `M${linePts[0]} L${linePts.join(' L')} L${(padL + step * (bars.length - 1)).toFixed(1)},${yPrev.toFixed(1)} L${padL},${yPrev.toFixed(1)} Z`;
 
-  // 盤中低點 / 高點轉折標記
+  // 直接在走勢圖轉折點上繪製分點買賣資訊標籤（自動避讓重疊與邊界裁切）
   let pivotsSvg = '';
+  const placedTop = [];
+  const placedBot = [];
+
   for (const pv of intra.pivots || []) {
     const cx = padL + step * pv.idx;
     const cy = yOfPrice(pv.price);
     const isLow = pv.type === 'low';
+    const isSel = pv.id === selectedPivotId;
     const col = isLow ? 'var(--up)' : 'var(--down)';
-    const triY = isLow ? Math.min(priceBottom - 6, cy + 9) : Math.max(padT + 4, cy - 9);
-    const triPts = isLow
-      ? `${cx.toFixed(1)},${(triY - 5).toFixed(1)} ${(cx - 5).toFixed(1)},${(triY + 4).toFixed(1)} ${(cx + 5).toFixed(1)},${(triY + 4).toFixed(1)}`
-      : `${cx.toFixed(1)},${(triY + 5).toFixed(1)} ${(cx - 5).toFixed(1)},${(triY - 4).toFixed(1)} ${(cx + 5).toFixed(1)},${(triY - 4).toFixed(1)}`;
-    const lblY = isLow ? Math.min(priceBottom + 7, triY + 12) : Math.max(12, triY - 6);
-    const anchor = cx < padL + 55 ? 'start' : cx > W - padR - 55 ? 'end' : 'middle';
+
+    const line1 = `${isLow ? '▲' : '▼'} ${pv.time} ${pv.price}`;
+    const line2 = pv.calloutText || '';
+    const charW = 8.2;
+    const estW = Math.max(line1.length * 6.8, line2.length * charW) + 14;
+    const boxW = Math.max(102, Math.min(188, estW));
+    const boxH = 32;
+
+    let boxX = cx - boxW / 2;
+    boxX = Math.max(padL + 2, Math.min(W - padR - boxW - 2, boxX));
+
+    // 垂直位置：高點在上方、低點在下方；若同側已有重疊框則錯開一層
+    let boxY = isLow ? Math.min(priceBottom - boxH - 2, cy + 16) : Math.max(4, cy - boxH - 16);
+    const placedList = isLow ? placedBot : placedTop;
+    for (const prev of placedList) {
+      const xOverlap = boxX < prev.x + prev.w + 4 && boxX + boxW + 4 > prev.x;
+      const yOverlap = Math.abs(boxY - prev.y) < boxH + 4;
+      if (xOverlap && yOverlap) {
+        boxY = isLow ? Math.max(padT + 4, prev.y - boxH - 6) : Math.min(priceBottom - boxH - 4, prev.y + boxH + 6);
+      }
+    }
+    placedList.push({ x: boxX, y: boxY, w: boxW });
+
+    const anchorY = isLow ? boxY : boxY + boxH;
+    const strokeW = isSel ? 1.8 : 1.1;
 
     pivotsSvg += `
-      <g>
-        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.6" fill="${col}"/>
-        <polygon points="${triPts}" fill="${col}"/>
-        <text x="${cx.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="${anchor}" class="chart-axis" style="font-weight:700;fill:${col};">${esc(pv.time)} (${pv.price})</text>
+      <g class="intra-pivot" data-intra-pivot="${esc(pv.id)}" style="cursor:pointer;">
+        ${isSel ? `<line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${volBottom}" stroke="${col}" stroke-width="1" stroke-dasharray="3 2" opacity="0.6"/>` : ''}
+        <line x1="${cx.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${anchorY.toFixed(1)}" stroke="${col}" stroke-width="1.2" opacity="0.85"/>
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isSel ? 5 : 3.8}" fill="${col}" stroke="var(--surface)" stroke-width="1.4"/>
+        <rect x="${boxX.toFixed(1)}" y="${boxY.toFixed(1)}" width="${boxW.toFixed(1)}" height="${boxH}" rx="6" fill="var(--surface)" stroke="${col}" stroke-width="${strokeW}" opacity="0.96"/>
+        <text x="${(boxX + 6).toFixed(1)}" y="${(boxY + 13).toFixed(1)}" class="chart-axis" style="font-weight:800;fill:${col};font-size:10px;">${esc(line1)}</text>
+        <text x="${(boxX + 6).toFixed(1)}" y="${(boxY + 26).toFixed(1)}" class="chart-axis" style="font-weight:700;fill:var(--text);font-size:10px;">${esc(line2)}</text>
+        <title>${esc(pv.title)} ${esc(pv.time)} (${pv.price}) ${esc(line2)}</title>
       </g>
     `;
   }
 
-  return `
-    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="當日盤中分時走勢與轉折圖">
-      <!-- 高點賣壓區與低點抄底區淡色價帶 -->
-      <rect x="${padL}" y="${yHighBandTop.toFixed(1)}" width="${plotW}" height="${Math.max(2, yHighBandBot - yHighBandTop).toFixed(1)}" fill="var(--down)" opacity="0.06"/>
-      <rect x="${padL}" y="${yLowBandTop.toFixed(1)}" width="${plotW}" height="${Math.max(2, yLowBandBot - yLowBandTop).toFixed(1)}" fill="var(--up)" opacity="0.06"/>
+  const pctStr = (p) => {
+    if (!prevClose) return '';
+    const v = ((p - prevClose) / prevClose) * 100;
+    return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+  };
 
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="當日盤中分時走勢與分點轉折標示圖">
+      ${hourLinesSvg}
       <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="chart-grid"/>
       <line x1="${padL}" y1="${yPrev.toFixed(1)}" x2="${W - padR}" y2="${yPrev.toFixed(1)}" stroke="var(--text-muted)" stroke-width="1.1" stroke-dasharray="4 3"/>
       <line x1="${padL}" y1="${priceBottom}" x2="${W - padR}" y2="${priceBottom}" class="chart-zero"/>
       <line x1="${padL}" y1="${volBottom}" x2="${W - padR}" y2="${volBottom}" class="chart-grid"/>
 
-      <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="chart-axis">${Math.round(maxP).toLocaleString()}</text>
+      <!-- 左側價位軸 -->
+      <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="chart-axis" style="fill:var(--up);">${Math.round(maxP).toLocaleString()}</text>
       <text x="${padL - 5}" y="${(yPrev + 3).toFixed(1)}" text-anchor="end" class="chart-axis" style="font-weight:700;">${Math.round(prevClose).toLocaleString()}</text>
-      <text x="${padL - 5}" y="${priceBottom + 3}" text-anchor="end" class="chart-axis">${Math.round(minP).toLocaleString()}</text>
+      <text x="${padL - 5}" y="${priceBottom + 3}" text-anchor="end" class="chart-axis" style="fill:var(--down);">${Math.round(minP).toLocaleString()}</text>
       <text x="${padL - 5}" y="${volTop + 8}" text-anchor="end" class="chart-axis">${Math.round(maxVol).toLocaleString()}</text>
       <text x="${padL - 5}" y="${volBottom}" text-anchor="end" class="chart-axis">量</text>
 
-      <path d="${areaD}" fill="${dayColor}" opacity="0.1"/>
-      <polyline points="${vwapPts.join(' ')}" fill="none" stroke="var(--trust)" stroke-width="1.3" stroke-dasharray="3 2" opacity="0.9"/>
+      <!-- 右側漲跌幅軸 -->
+      <text x="${W - padR + 5}" y="${padT + 4}" text-anchor="start" class="chart-axis" style="fill:var(--up);">${esc(pctStr(maxP))}</text>
+      <text x="${W - padR + 5}" y="${(yPrev + 3).toFixed(1)}" text-anchor="start" class="chart-axis">0.00%</text>
+      <text x="${W - padR + 5}" y="${priceBottom + 3}" text-anchor="start" class="chart-axis" style="fill:var(--down);">${esc(pctStr(minP))}</text>
+
+      <path d="${areaD}" fill="${dayColor}" opacity="0.13"/>
+      <polyline points="${vwapPts.join(' ')}" fill="none" stroke="var(--trust)" stroke-width="1.35" opacity="0.9"/>
       <polyline points="${linePts.join(' ')}" fill="none" stroke="${dayColor}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
       ${volsSvg}
       ${pivotsSvg}
-      ${timeLabelsSvg}
     </svg>
   `;
 }

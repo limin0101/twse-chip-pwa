@@ -37,7 +37,7 @@ import {
   parseBrokerCsvText
 } from './parser.js';
 
-const APP_VERSION = 'v1.5';
+const APP_VERSION = 'v1.6';
 const APP_BUILD_DATE = '2026-12-22';
 
 const DEFAULT_WATCHLIST = [
@@ -52,11 +52,12 @@ const state = {
   selectedDate: null,
   brokerFilter: 'all',
   brokerSide: 'buy',
-  turningView: 'kline',      // 'intraday' = 當日分時走勢 | 'kline' = 日K線型態
-  selectedKlineDate: null,   // K線圖中點擊選取的日期
-  showPatternGuide: false,   // 展開 16 種 K 線型態圖鑑
-  turningRadius: 1,          // 1 = 前後 ±1 日, 0 = 僅當日
-  turningRealOnly: false,    // true = 只看實盤 CSV / API
+  turningView: 'intraday',       // 'intraday' = 當日分時走勢 | 'kline' = 日K線型態
+  selectedIntradayPivotId: null, // 當日分時圖選中的轉折點 ID
+  selectedKlineDate: null,       // K線圖中點擊選取的日期
+  showPatternGuide: false,       // 展開 16 種 K 線型態圖鑑
+  turningRadius: 1,              // 1 = 前後 ±1 日, 0 = 僅當日
+  turningRealOnly: false,        // true = 只看實盤 CSV / API
   selectedTurningDate: null,
   customWatchIds: new Set(['1470', '9268']),
   theme: 'light',
@@ -709,8 +710,11 @@ function renderTurningPointsView(container) {
     const intraBars = (intraday && intraday[targetDate]) || [];
     const intra = analyzeIntradayTurningPoints(intraBars, priceDay, brokerDay, state.customWatchIds);
 
-    const lowBuyers = filterBrokerList(intra.lowZoneBuyers);
-    const highSellers = filterBrokerList(intra.highZoneSellers);
+    const pivots = intra.pivots || [];
+    if (!state.selectedIntradayPivotId || !pivots.some((p) => p.id === state.selectedIntradayPivotId)) {
+      state.selectedIntradayPivotId = pivots[0]?.id || null;
+    }
+    const activePivot = pivots.find((p) => p.id === state.selectedIntradayPivotId) || pivots[0] || null;
 
     const renderZoneRow = (b, side) => `
       <button class="tp-broker-item" data-broker-id="${escapeHtml(b.id)}" type="button">
@@ -720,7 +724,7 @@ function renderTurningPointsView(container) {
             <span class="broker-id">${escapeHtml(b.id)}</span>
             ${b.tags.map((t) => `<span class="tag ${t.key}">${t.label}</span>`).join('')}
           </div>
-          <div class="card-sub tabular">${side === 'buy' ? '低檔區買進均價' : '高檔區賣出均價'} ${b.avgPrice} 元 ・ 全日淨 ${formatSigned(b.netLots)} 張</div>
+          <div class="card-sub tabular">${side === 'buy' ? '此價區買進均價' : '此價區賣出均價'} ${b.avgPrice} 元 ・ 全日淨 ${formatSigned(b.netLots)} 張</div>
         </div>
         <div class="tabular ${side === 'buy' ? 'text-up' : 'text-down'}" style="font-weight:800;font-size:14px;white-space:nowrap;">
           ${side === 'buy' ? '+' : '-'}${b.lots} 張
@@ -728,64 +732,75 @@ function renderTurningPointsView(container) {
       </button>
     `;
 
-    const pivotChipsHtml = intra.pivots.length
-      ? intra.pivots
-          .map(
-            (pv) => `
-        <div class="kpi-cell" style="padding:8px 10px;">
-          <div class="kpi-label"><span>${pv.type === 'low' ? '▲ 盤中低點轉折' : '▼ 盤中高點轉折'}</span><span>${escapeHtml(pv.time)}</span></div>
-          <div class="kpi-value tabular ${pv.type === 'low' ? 'text-up' : 'text-down'}" style="font-size:16px;">${pv.price} 元</div>
-          <div class="kpi-foot tabular">${pv.type === 'low' ? `低檔抄底區 ≤ ${intra.lowZoneMax}` : `高檔賣壓區 ≥ ${intra.highZoneMin}`}</div>
-        </div>`
-          )
-          .join('')
-      : '';
+    const pivotPillsHtml = pivots
+      .map((pv) => {
+        const isSel = activePivot && pv.id === activePivot.id;
+        const tone = pv.type === 'low' ? 'text-up' : 'text-down';
+        const activeCls = isSel ? `active ${pv.type}` : '';
+        return `
+          <button class="tp-pill ${activeCls}" data-intra-pivot="${escapeHtml(pv.id)}" type="button">
+            <div class="tp-pill-head">
+              <span class="${tone}">${pv.type === 'low' ? '▲' : '▼'} ${escapeHtml(pv.time)} (${pv.price})</span>
+            </div>
+            <div class="tp-pill-sub tabular">${escapeHtml(pv.title)}</div>
+          </button>
+        `;
+      })
+      .join('');
+
+    const selBuyers = activePivot ? filterBrokerList(activePivot.topBuyers) : [];
+    const selSellers = activePivot ? filterBrokerList(activePivot.topSellers) : [];
 
     const zoneNote = !brokerDay
       ? `<div class="empty-chart" style="margin-top:6px;">
-          ${escapeHtml(targetDate)} 尚未匯入官方分點 CSV，匯入後即可顯示當日低檔抄底與高檔出貨分點。
+          ${escapeHtml(targetDate)} 尚未匯入官方分點 CSV，匯入後即可在走勢圖轉折點直接標示買賣主力。
           <div style="margin-top:8px;"><button id="btnTpGoImport" class="btn-secondary" type="button">前往匯入 CSV</button></div>
         </div>`
-      : `
-        <div class="card-sub" style="margin-bottom:4px;">
-          ${intra.hasExactLevels ? '依證交所 CSV 逐價位明細精準統計' : '依該日分點均價推估（重新匯入今日 CSV 可啟用逐價位精準統計）'}
-        </div>
-        <div class="tp-split-head">
-          <span class="text-up">▲ 低點價區買最多（≤ ${intra.lowZoneMax} 元）</span>
-          <span class="card-sub">點擊看分點詳情</span>
-        </div>
-        <div>${lowBuyers.length ? lowBuyers.map((b) => renderZoneRow(b, 'buy')).join('') : '<div class="card-sub">此價區無符合分點</div>'}</div>
+      : !activePivot
+        ? `<div class="card-sub">尚無盤中顯著轉折點</div>`
+        : `
+          <div class="card-sub tabular" style="margin-bottom:4px;">
+            價位區間 ${activePivot.bandMin} ~ ${activePivot.bandMax} 元 ・
+            ${intra.hasExactLevels ? '依證交所 CSV 逐價位明細精準比對' : '依分點均價推估（重新匯入今日 CSV 可啟用逐價位精準比對）'}
+          </div>
+          <div class="tp-split-head">
+            <span class="text-up">▲ 此轉折價位買超主力</span>
+            <span class="card-sub">點擊看分點詳情</span>
+          </div>
+          <div>${selBuyers.length ? selBuyers.map((b) => renderZoneRow(b, 'buy')).join('') : '<div class="card-sub">此價位區間無符合買超分點</div>'}</div>
 
-        <div class="tp-split-head">
-          <span class="text-down">▼ 高點價區賣最多（≥ ${intra.highZoneMin} 元）</span>
-          <span class="card-sub">點擊看分點詳情</span>
-        </div>
-        <div>${highSellers.length ? highSellers.map((b) => renderZoneRow(b, 'sell')).join('') : '<div class="card-sub">此價區無符合分點</div>'}</div>
-      `;
+          <div class="tp-split-head">
+            <span class="text-down">▼ 此轉折價位賣超主力</span>
+            <span class="card-sub">點擊看分點詳情</span>
+          </div>
+          <div>${selSellers.length ? selSellers.map((b) => renderZoneRow(b, 'sell')).join('') : '<div class="card-sub">此價位區間無符合賣超分點</div>'}</div>
+        `;
 
     container.innerHTML = `
       ${modeToggleHtml}
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">當日盤中分時走勢（${escapeHtml(targetDate)}）</h2>
+            <h2 class="card-title">當日盤中走勢與轉折分點（${escapeHtml(targetDate)}）</h2>
             <div class="card-sub tabular">開 ${priceDay?.open ?? '--'} ・ 高 ${intra.dayHigh || '--'} ・ 低 ${intra.dayLow || '--'} ・ 收 ${priceDay?.close ?? '--'}</div>
           </div>
-          <span class="card-sub">09:00–13:30</span>
+          <span class="card-sub">點圖上標籤切換</span>
         </div>
         <div class="chart-legend">
-          <span><i class="legend-dot" style="background:var(--up)"></i>▲ 盤中低點</span>
-          <span><i class="legend-dot" style="background:var(--down)"></i>▼ 盤中高點</span>
-          <span><i class="legend-dot" style="background:var(--trust)"></i>均價 VWAP</span>
+          <span><i class="legend-dot" style="background:var(--up)"></i>▲ 低點轉折</span>
+          <span><i class="legend-dot" style="background:var(--down)"></i>▼ 高點轉折</span>
+          <span><i class="legend-dot" style="background:var(--trust)"></i>均價線</span>
           <span><i class="legend-dot" style="background:var(--text-muted)"></i>昨收 ${intra.prevClose || '--'}</span>
         </div>
-        ${renderIntradayTurningChart(intra, targetDate)}
-        ${pivotChipsHtml ? `<div class="kpi-grid" style="margin-top:10px;">${pivotChipsHtml}</div>` : ''}
+        ${renderIntradayTurningChart(intra, targetDate, activePivot?.id)}
+        ${pivotPillsHtml ? `<div class="tp-pill-strip" style="margin-top:8px;">${pivotPillsHtml}</div>` : ''}
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">當日轉折價區：誰在低點買、高點賣</h2>
+          <h2 class="card-title ${activePivot?.type === 'low' ? 'text-up' : activePivot?.type === 'high' ? 'text-down' : ''}">
+            ${activePivot ? `${activePivot.type === 'low' ? '▲' : '▼'} ${escapeHtml(activePivot.time)} ${escapeHtml(activePivot.title)}（${activePivot.price} 元）` : '當日轉折分點明細'}
+          </h2>
           <span class="card-sub">${brokerDay?.source === 'csv' ? '實盤 CSV' : brokerDay ? '範例' : '待匯入'}</span>
         </div>
         ${zoneNote}
@@ -989,6 +1004,13 @@ function bindTurningCommonEvents(container) {
   container.querySelectorAll('[data-tp-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.turningView = btn.dataset.tpView;
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('[data-intra-pivot]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedIntradayPivotId = el.dataset.intraPivot;
       renderBrokersTab();
     });
   });
