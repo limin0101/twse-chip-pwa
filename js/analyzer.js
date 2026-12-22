@@ -916,12 +916,17 @@ function detectIntradaySwings(enrichedBars, prevClose) {
     swings.push({ type: 'high', idx: absHighIdx, price: enrichedBars[absHighIdx].h });
   }
 
-  // 依時間排序並去除過於貼近的重複點（至少相隔 4 根 5 分鐘 K ≈ 20 分鐘），最多取 4 個最具代表性的轉折
+  // 依時間排序並去除重複點（相隔 < 20 分鐘或同方向且價差 < 0.4% 的重複高／低點合併為一個）
   swings.sort((a, b) => a.idx - b.idx);
   const cleaned = [];
   for (const s of swings) {
     const prev = cleaned[cleaned.length - 1];
-    if (prev && s.idx - prev.idx < 4 && prev.type === s.type) {
+    const sameSideNearPrice =
+      prev &&
+      prev.type === s.type &&
+      (s.idx - prev.idx < 4 || Math.abs(s.price - prev.price) / Math.max(1, prev.price) < 0.004);
+
+    if (sameSideNearPrice) {
       if ((s.type === 'low' && s.price < prev.price) || (s.type === 'high' && s.price > prev.price)) {
         cleaned[cleaned.length - 1] = s;
       }
@@ -932,19 +937,19 @@ function detectIntradaySwings(enrichedBars, prevClose) {
     }
   }
 
-  // 若超過 4 個，優先保留全日最低、最高與波動幅度最大的中間轉折
-  let finalSwings = cleaned;
-  if (cleaned.length > 4) {
-    const scored = cleaned.map((s) => {
-      const isExtreme = s.idx === absLowIdx || s.idx === absHighIdx ? 1000 : 0;
-      const distFromMid = Math.abs(s.price - (dayHigh + dayLow) / 2);
-      return { ...s, priority: isExtreme + distFromMid };
-    });
-    finalSwings = scored
-      .sort((a, b) => b.priority - a.priority)
-      .slice(0, 4)
-      .sort((a, b) => a.idx - b.idx);
-  }
+  // 若同一側（同為 high 或同為 low）超過 2 個，只保留最具代表性的 2 個（避免上下標註欄過度擁擠）
+  const keepMaxPerSide = (list, side, extremeIdx) => {
+    const sideItems = list.filter((x) => x.type === side);
+    if (sideItems.length <= 2) return sideItems;
+    return sideItems
+      .map((s) => ({ ...s, prio: (s.idx === extremeIdx ? 1000 : 0) + Math.abs(s.price - (dayHigh + dayLow) / 2) }))
+      .sort((a, b) => b.prio - a.prio)
+      .slice(0, 2);
+  };
+  const finalSwings = [
+    ...keepMaxPerSide(cleaned, 'low', absLowIdx),
+    ...keepMaxPerSide(cleaned, 'high', absHighIdx)
+  ].sort((a, b) => a.idx - b.idx);
 
   return finalSwings.map((s, k) => {
     const bar = enrichedBars[s.idx];
