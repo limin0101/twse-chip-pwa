@@ -279,3 +279,87 @@ export function renderBrokerHistoryChart(history) {
     </svg>
   `;
 }
+
+/**
+ * 股價走勢與轉折點標記圖（🔺 波段低點 / 🔻 波段高點）
+ */
+export function renderTurningPointsChart(prices, turningPoints = [], selectedDate = null) {
+  if (!prices || prices.length < 2) {
+    return '<div class="empty-chart">尚無足夠日行情資料偵測轉折點</div>';
+  }
+
+  const data = prices.slice(-37);
+  const W = 560;
+  const H = 190;
+  const padL = 46;
+  const padR = 16;
+  const padT = 22;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const closes = data.map((p) => p.close);
+  const minP = Math.min(...closes) * 0.985;
+  const maxP = Math.max(...closes) * 1.015;
+  const span = Math.max(1, maxP - minP);
+  const step = plotW / Math.max(1, data.length - 1);
+
+  const coordByDate = new Map();
+  const pts = data.map((p, idx) => {
+    const x = padL + step * idx;
+    const y = padT + plotH - ((p.close - minP) / span) * plotH;
+    coordByDate.set(p.date, { x, y, close: p.close });
+    return { x, y, date: p.date };
+  });
+
+  const lineD = pts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
+  const areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${(H - padB).toFixed(1)} L${pts[0].x.toFixed(1)},${(H - padB).toFixed(1)} Z`;
+
+  let labelsSvg = '';
+  [0, Math.floor(data.length / 2), data.length - 1].forEach((idx) => {
+    const pt = pts[idx];
+    if (pt) {
+      labelsSvg += `<text x="${pt.x.toFixed(1)}" y="${H - 7}" text-anchor="middle" class="chart-axis">${esc(shortDate(pt.date))}</text>`;
+    }
+  });
+
+  let markersSvg = '';
+  for (const tp of turningPoints) {
+    const c = coordByDate.get(tp.date);
+    if (!c) continue;
+    const isSel = tp.date === selectedDate;
+    const isLow = tp.type === 'low';
+    const cls = isLow ? 'fill-up' : 'fill-down';
+    const triY = isLow ? c.y + 11 : c.y - 11;
+    const triPts = isLow
+      ? `${c.x.toFixed(1)},${(triY - 6).toFixed(1)} ${(c.x - 5.5).toFixed(1)},${(triY + 4).toFixed(1)} ${(c.x + 5.5).toFixed(1)},${(triY + 4).toFixed(1)}`
+      : `${c.x.toFixed(1)},${(triY + 6).toFixed(1)} ${(c.x - 5.5).toFixed(1)},${(triY - 4).toFixed(1)} ${(c.x + 5.5).toFixed(1)},${(triY - 4).toFixed(1)}`;
+    const lblY = isLow ? triY + 14 : triY - 7;
+
+    markersSvg += `
+      <g class="tp-marker" data-tp-date="${esc(tp.date)}" style="cursor:pointer;">
+        ${isSel ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="9" fill="none" stroke="${isLow ? 'var(--up)' : 'var(--down)'}" stroke-width="2" opacity="0.75"/>` : ''}
+        <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" class="${cls}"/>
+        <polygon points="${triPts}" class="${cls}"/>
+        <text x="${c.x.toFixed(1)}" y="${Math.max(12, Math.min(H - 16, lblY)).toFixed(1)}" text-anchor="middle" class="chart-axis" style="font-weight:700;fill:${isLow ? 'var(--up)' : 'var(--down)'};">${esc(shortDate(tp.date))}</text>
+        <title>${esc(tp.date)} ${esc(tp.label)} 收盤 ${tp.close}</title>
+      </g>
+    `;
+  }
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="股價轉折點走勢圖">
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="chart-grid"/>
+      <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" class="chart-grid"/>
+      <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" class="chart-grid"/>
+      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="chart-axis">${Math.round(maxP).toLocaleString()}</text>
+      <text x="${padL - 6}" y="${(padT + plotH / 2 + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${Math.round((maxP + minP) / 2).toLocaleString()}</text>
+      <text x="${padL - 6}" y="${H - padB + 4}" text-anchor="end" class="chart-axis">${Math.round(minP).toLocaleString()}</text>
+      <path d="${areaD}" fill="var(--price-line)" opacity="0.06"/>
+      <path d="${lineD}" fill="none" class="stroke-price" stroke-width="2" stroke-linejoin="round"/>
+      ${markersSvg}
+      ${labelsSvg}
+    </svg>
+  `;
+}
+

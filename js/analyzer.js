@@ -435,3 +435,301 @@ export function formatSigned(val, decimals = 1) {
   const fixed = Number.isInteger(n) ? n.toLocaleString('zh-TW') : n.toFixed(decimals);
   return n > 0 ? `+${fixed}` : `${fixed}`;
 }
+
+/**
+ * 自動偵測股價波段轉折點（波段低點轉折 🔺 / 波段高點轉折 🔻 / 帶量轉強或轉弱）
+ * @param {Array} prices 按日期排序的日行情陣列 [{ date, open, high, low, close, changePct, volumeLots }]
+ */
+export function detectPriceTurningPoints(prices = []) {
+  const sorted = [...prices]
+    .filter((p) => p && p.date && Number(p.close) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  if (sorted.length < 3) return [];
+
+  const rawPivots = [];
+  const n = sorted.length;
+
+  // 1. 偵測局部波段低點與波段高點（標準左右 2 交易日窗口，尾端放寬為左右 1 交易日）
+  for (let i = 1; i < n - 1; i++) {
+    const w = i >= 2 && i <= n - 3 ? 2 : 1;
+    const cur = sorted[i];
+    let isLow = true;
+    let isHigh = true;
+
+    for (let k = i - w; k <= i + w; k++) {
+      if (k === i) continue;
+      if (sorted[k].close < cur.close) isLow = false;
+      if (sorted[k].close > cur.close) isHigh = false;
+    }
+
+    // 確認非平坦橫盤（至少與窗口內一側有實質價差 >= 1.2%）
+    if (isLow) {
+      const maxNeighbor = Math.max(...sorted.slice(i - w, i + w + 1).map((x) => x.close));
+      const swingPct = ((maxNeighbor - cur.close) / cur.close) * 100;
+      if (swingPct >= 1.2) {
+        rawPivots.push({ idx: i, type: 'low', label: '波段低點轉折', ...cur });
+      }
+    } else if (isHigh) {
+      const minNeighbor = Math.min(...sorted.slice(i - w, i + w + 1).map((x) => x.close));
+      const swingPct = ((cur.close - minNeighbor) / cur.close) * 100;
+      if (swingPct >= 1.2) {
+        rawPivots.push({ idx: i, type: 'high', label: '波段高點轉折', ...cur });
+      }
+    }
+  }
+
+  // 2. 合併相鄰同方向轉折（同為 low 取最低價；同為 high 取最高價）
+  const pivots = [];
+  for (const p of rawPivots) {
+    const prev = pivots[pivots.length - 1];
+    if (prev && prev.type === p.type) {
+      if ((p.type === 'low' && p.close <= prev.close) || (p.type === 'high' && p.close >= prev.close)) {
+        pivots[pivots.length - 1] = p;
+      }
+    } else {
+      pivots.push(p);
+    }
+  }
+
+  // 3. 偵測最新交易日是否為「帶量表態／急轉日」（例如突破或急殺 >= 2.2% 且量增）
+  const lastIdx = n - 1;
+  const last = sorted[lastIdx];
+  const avgVol5 =
+    sorted.slice(Math.max(0, lastIdx - 5), lastIdx).reduce((a, b) => a + (b.volumeLots || 0), 0) /
+    Math.max(1, Math.min(5, lastIdx));
+  const lastPct = Number(last.changePct) || 0;
+  const alreadyHasLast = pivots.some((p) => p.idx === lastIdx);
+
+  if (!alreadyHasLast && Math.abs(lastPct) >= 2.2 && (!avgVol5 || (last.volumeLots || 0) >= avgVol5 * 1.1)) {
+    pivots.push({
+      idx: lastIdx,
+      type: lastPct > 0 ? 'low' : 'high',
+      isLatestSignal: true,
+      label: lastPct > 0 ? '帶量轉強表態' : '帶量轉弱警戒',
+      ...last
+    });
+  }
+
+  // 4. 計算每個轉折點之後的波段漲跌幅（至下一個反向轉折點或最新收盤價）
+  return pivots.map((p, pi) => {
+    const nextPivot = pivots[pi + 1];
+    const target = nextPivot || sorted[n - 1];
+    const movePct =
+      target && target.idx > p.idx
+        ? +(((target.close - p.close) / p.close) * 100).toFixed(2)
+        : p.isLatestSignal
+          ? +(Number(p.changePct) || 0).toFixed(2)
+          : 0;
+
+    return {
+      ...p,
+      movePct,
+      nextDate: target && target.idx > p.idx ? target.date : null,
+      nextClose: target && target.idx > p.idx ? target.close : null
+    };
+  });
+}
+
+/**
+ * 分析各股價轉折點誰買誰賣，並產出「低買高賣神準分點榜」
+ * @param {Array} prices 日行情陣列
+ * @param {Array} brokerDays 分點每日資料陣列
+ * @param {object} options { windowRadius: 1 | 0, customWatchIds: Set, realOnly: boolean }
+ */
+export function analyzeTurningPointBrokers(prices = [], brokerDays = [], options = {}) {
+  const windowRadius = options.windowRadius ?? 1;
+  const customWatchIds = options.customWatchIds || new Set();
+  const realOnly = Boolean(options.realOnly);
+
+  const sortedPrices = [...prices]
+    .filter((p) => p && p.date && Number(p.close) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const turningPoints = detectPriceTurningPoints(sortedPrices);
+  const filteredBrokerDays = realOnly
+    ? brokerDays.filter((d) => d.source !== 'demo')
+    : brokerDays;
+
+  const brokerByDate = new Map(filteredBrokerDays.map((d) => [d.date, d]));
+  const smartMap = new Map();
+
+  const detailedTurns = turningPoints.map((tp) => {
+    const startIdx = Math.max(0, tp.idx - windowRadius);
+    const endIdx = Math.min(sortedPrices.length - 1, tp.idx + windowRadius);
+    const windowDates = sortedPrices.slice(startIdx, endIdx + 1).map((p) => p.date);
+
+    const matchedDays = windowDates.map((d) => brokerByDate.get(d)).filter(Boolean);
+    const hasRealCsv = matchedDays.some((d) => d.source === 'csv' || d.source === 'api');
+    const hasDemoOnly = matchedDays.length > 0 && !hasRealCsv;
+
+    // 彙整此轉折窗口內的各分點買賣
+    const bMap = new Map();
+    let totalVolLots = 0;
+
+    for (const day of matchedDays) {
+      totalVolLots += Number(day.totalVolumeLots) || 0;
+      for (const b of day.brokers || []) {
+        let entry = bMap.get(b.id);
+        if (!entry) {
+          entry = {
+            id: b.id,
+            name: b.name,
+            buyShares: 0,
+            sellShares: 0,
+            buyAmount: 0,
+            sellAmount: 0
+          };
+          bMap.set(b.id, entry);
+        }
+        entry.buyShares += b.buyShares || 0;
+        entry.sellShares += b.sellShares || 0;
+        entry.buyAmount += b.buyAmount || 0;
+        entry.sellAmount += b.sellAmount || 0;
+      }
+    }
+
+    const brokers = Array.from(bMap.values()).map((b) => {
+      const netShares = b.buyShares - b.sellShares;
+      const buyLots = +(b.buyShares / 1000).toFixed(2);
+      const sellLots = +(b.sellShares / 1000).toFixed(2);
+      const netLots = +(netShares / 1000).toFixed(2);
+      const avgBuyPrice = b.buyShares > 0 ? +(b.buyAmount / b.buyShares).toFixed(1) : 0;
+      const avgSellPrice = b.sellShares > 0 ? +(b.sellAmount / b.sellShares).toFixed(1) : 0;
+      const cls = classifyBroker(b.id, b.name, customWatchIds);
+      return {
+        ...b,
+        netShares,
+        buyLots,
+        sellLots,
+        netLots,
+        avgBuyPrice,
+        avgSellPrice,
+        avgPrice: netLots >= 0 ? avgBuyPrice : avgSellPrice,
+        ...cls
+      };
+    });
+
+    const topBuyers = brokers
+      .filter((b) => b.netLots > 0)
+      .sort((a, b) => b.netLots - a.netLots)
+      .slice(0, 6);
+
+    const topSellers = brokers
+      .filter((b) => b.netLots < 0)
+      .sort((a, b) => a.netLots - b.netLots)
+      .slice(0, 6);
+
+    // 累計進「低買高賣神準分點榜」（僅計入有實際進出且具代表性的分點）
+    for (const b of brokers) {
+      if (Math.abs(b.netLots) < 5) continue;
+      let sm = smartMap.get(b.id);
+      if (!sm) {
+        const cls = classifyBroker(b.id, b.name, customWatchIds);
+        sm = {
+          id: b.id,
+          name: b.name,
+          lowBuyLots: 0,
+          highSellLots: 0,
+          highBuyLots: 0,
+          lowSellLots: 0,
+          hits: 0,
+          misses: 0,
+          events: [],
+          ...cls
+        };
+        smartMap.set(b.id, sm);
+      }
+
+      const isGoodCall =
+        (tp.type === 'low' && b.netLots > 0) || (tp.type === 'high' && b.netLots < 0);
+
+      if (tp.type === 'low') {
+        if (b.netLots > 0) sm.lowBuyLots += b.netLots;
+        else sm.lowSellLots += Math.abs(b.netLots);
+      } else {
+        if (b.netLots < 0) sm.highSellLots += Math.abs(b.netLots);
+        else sm.highBuyLots += b.netLots;
+      }
+
+      if (isGoodCall) sm.hits += 1;
+      else sm.misses += 1;
+
+      sm.events.push({
+        date: tp.date,
+        type: tp.type,
+        label: tp.label,
+        close: tp.close,
+        movePct: tp.movePct,
+        netLots: b.netLots,
+        avgPrice: b.avgPrice,
+        isGoodCall,
+        hasRealCsv
+      });
+    }
+
+    return {
+      ...tp,
+      windowDates,
+      matchedDates: matchedDays.map((d) => d.date),
+      hasRealCsv,
+      hasDemoOnly,
+      missingBrokerData: matchedDays.length === 0,
+      totalVolLots: +totalVolLots.toFixed(1),
+      topBuyers,
+      topSellers,
+      allBrokers: brokers
+    };
+  });
+
+  // 計算神準分點分數與角色稱號
+  const smartBrokers = Array.from(smartMap.values())
+    .map((s) => {
+      const totalEvents = s.hits + s.misses;
+      const winRate = totalEvents > 0 ? Math.round((s.hits / totalEvents) * 100) : 0;
+      const goodLots = +(s.lowBuyLots + s.highSellLots).toFixed(1);
+      const badLots = +(s.highBuyLots + s.lowSellLots).toFixed(1);
+      const netSmartLots = +(goodLots - badLots).toFixed(1);
+
+      let badge = '';
+      let badgeTone = 'neutral';
+      if (s.lowBuyLots >= 20 && s.highSellLots >= 20 && netSmartLots > 0) {
+        badge = '波段贏家';
+        badgeTone = 'bull';
+      } else if (s.lowBuyLots >= 25 && s.lowBuyLots > s.lowSellLots * 1.5) {
+        badge = '低點抄底王';
+        badgeTone = 'bull';
+      } else if (s.highSellLots >= 25 && s.highSellLots > s.highBuyLots * 1.5) {
+        badge = '高點先知';
+        badgeTone = 'bear';
+      } else if (netSmartLots < -30 && s.misses > s.hits) {
+        badge = '反指標';
+        badgeTone = 'warn';
+      }
+
+      return {
+        ...s,
+        lowBuyLots: +s.lowBuyLots.toFixed(1),
+        highSellLots: +s.highSellLots.toFixed(1),
+        goodLots,
+        badLots,
+        netSmartLots,
+        totalEvents,
+        winRate,
+        badge,
+        badgeTone
+      };
+    })
+    .filter((s) => s.netSmartLots > 0 || s.badge === '反指標')
+    .sort((a, b) => b.netSmartLots - a.netSmartLots);
+
+  const smartById = new Map(Array.from(smartMap.values()).map((s) => [s.id, s]));
+
+  return {
+    turningPoints: detailedTurns,
+    smartBrokers: smartBrokers.filter((s) => s.netSmartLots > 0).slice(0, 10),
+    antiBrokers: smartBrokers.filter((s) => s.badge === '反指標').slice(0, 5),
+    smartById
+  };
+}
+

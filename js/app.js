@@ -1,11 +1,17 @@
 // 台股分點籌碼日報 PWA 主應用程式
 
-import { analyzeChipWindow, buildDailyMainForceSeries, formatSigned } from './analyzer.js';
+import {
+  analyzeChipWindow,
+  analyzeTurningPointBrokers,
+  buildDailyMainForceSeries,
+  formatSigned
+} from './analyzer.js';
 import {
   renderBrokerHistoryChart,
   renderInstitutionalChart,
   renderMainForceChart,
-  renderMarginChart
+  renderMarginChart,
+  renderTurningPointsChart
 } from './charts.js';
 import {
   clearAllBrokerDays,
@@ -37,11 +43,14 @@ const state = {
   selectedDate: null,
   brokerFilter: 'all',
   brokerSide: 'buy',
+  turningRadius: 1,          // 1 = 轉折前後 ±1 日, 0 = 僅轉折當日
+  turningRealOnly: false,    // true = 只看實盤 CSV / API
+  selectedTurningDate: null, // 選中的轉折日期
   customWatchIds: new Set(['1470', '9268']),
   theme: 'light',
-  remoteData: null,      // 來自 data/{code}.json（GitHub Actions 每日產出）
-  localBrokerDays: [],   // 來自 IndexedDB（手機匯入的官方 CSV）
-  merged: null           // 合併後的完整股價、法人、資券與分點資料
+  remoteData: null,          // 來自 data/{code}.json（GitHub Actions 每日產出）
+  localBrokerDays: [],       // 來自 IndexedDB（手機匯入的官方 CSV）
+  merged: null               // 合併後的完整股價、法人、資券與分點資料
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -131,6 +140,7 @@ function bindGlobalEvents() {
   $('#stockSelect').addEventListener('change', async (e) => {
     state.stockCode = e.target.value;
     state.selectedDate = null;
+    state.selectedTurningDate = null;
     await loadStockData(state.stockCode);
   });
 
@@ -576,6 +586,16 @@ function filterBrokerList(list) {
 
 function renderBrokersTab() {
   const container = $('#brokersContent');
+  const isTurning = state.brokerSide === 'turning';
+
+  // 轉折買賣模式獨立控制轉折窗口，隱藏一般天數列與屬性篩選（仍可在轉折清單內篩選）
+  $('#brokerWindowBar').classList.toggle('hidden', isTurning);
+
+  if (isTurning) {
+    renderTurningPointsView(container);
+    return;
+  }
+
   const { analysis } = getAnalysisForCurrentView();
 
   if (!analysis) {
@@ -652,11 +672,244 @@ function renderBrokersTab() {
   });
 }
 
+function renderTurningPointsView(container) {
+  const { prices, brokerDays } = state.merged;
+  const result = analyzeTurningPointBrokers(prices, brokerDays, {
+    windowRadius: state.turningRadius,
+    customWatchIds: state.customWatchIds,
+    realOnly: state.turningRealOnly
+  });
+
+  const turns = result.turningPoints;
+  if (turns.length === 0) {
+    container.innerHTML = `<div class="card"><div class="empty-chart">尚無足夠日行情資料偵測股價轉折點（至少需 3 個交易日）。</div></div>`;
+    return;
+  }
+
+  // 預設選取最新一個有實盤 CSV 的轉折點，否則選最新轉折點
+  if (!state.selectedTurningDate || !turns.some((t) => t.date === state.selectedTurningDate)) {
+    const latestWithCsv = [...turns].reverse().find((t) => t.hasRealCsv);
+    state.selectedTurningDate = (latestWithCsv || turns[turns.length - 1]).date;
+  }
+
+  const activeTurn = turns.find((t) => t.date === state.selectedTurningDate) || turns[turns.length - 1];
+  const isLow = activeTurn.type === 'low';
+
+  const pillsHtml = [...turns]
+    .reverse()
+    .map((tp) => {
+      const activeCls = tp.date === activeTurn.date ? `active ${tp.type}` : '';
+      const icon = tp.type === 'low' ? '▲' : '▼';
+      const tone = tp.type === 'low' ? 'text-up' : 'text-down';
+      const srcTag = tp.hasRealCsv ? 'CSV' : tp.hasDemoOnly ? '範例' : '待匯入';
+      const moveStr = tp.movePct ? `${tp.movePct > 0 ? '+' : ''}${tp.movePct}%` : '--';
+      return `
+        <button class="tp-pill ${activeCls}" data-tp-date="${escapeHtml(tp.date)}" type="button">
+          <div class="tp-pill-head">
+            <span class="${tone}">${icon} ${escapeHtml(tp.date.slice(5))}</span>
+            <span class="tag ${tp.hasRealCsv ? 'streak' : 'gov'}">${srcTag}</span>
+          </div>
+          <div class="tp-pill-sub tabular">收 ${tp.close} ・ ${moveStr}</div>
+        </button>
+      `;
+    })
+    .join('');
+
+  const filteredBuyers = filterBrokerList(activeTurn.topBuyers);
+  const filteredSellers = filterBrokerList(activeTurn.topSellers);
+
+  const renderTurnBrokerRow = (b, side) => `
+    <button class="tp-broker-item" data-broker-id="${escapeHtml(b.id)}" type="button">
+      <div style="min-width:0;">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+          <b style="font-size:13px;">${escapeHtml(b.name)}</b>
+          <span class="broker-id">${escapeHtml(b.id)}</span>
+          ${b.tags.map((t) => `<span class="tag ${t.key}">${t.label}</span>`).join('')}
+        </div>
+        <div class="card-sub tabular">買 ${b.buyLots} / 賣 ${b.sellLots} ・ 均價 ${b.avgPrice || '--'}</div>
+      </div>
+      <div class="tabular ${side === 'buy' ? 'text-up' : 'text-down'}" style="font-weight:800;font-size:14px;white-space:nowrap;">
+        ${formatSigned(b.netLots)} 張
+      </div>
+    </button>
+  `;
+
+  const turnDetailBody = activeTurn.missingBrokerData
+    ? `<div class="empty-chart" style="margin-top:8px;">
+        此轉折窗口（${escapeHtml(activeTurn.windowDates.join('、'))}）尚未匯入實盤分點 CSV。<br/>
+        每日盤後匯入 CSV 後，系統會自動標記轉折點的主力抄底與高賣分點。
+        <div style="margin-top:10px;"><button id="btnTpGoImport" class="btn-secondary" type="button">前往匯入 CSV</button></div>
+      </div>`
+    : `
+      <div class="tp-split-head">
+        <span class="text-up">${isLow ? '▲ 低點抄底／轉強買超主力' : '▲ 高檔追買分點'}</span>
+        <span class="card-sub">點擊看歷史明細</span>
+      </div>
+      <div>${filteredBuyers.length ? filteredBuyers.map((b) => renderTurnBrokerRow(b, 'buy')).join('') : '<div class="card-sub">此篩選下無買超分點</div>'}</div>
+
+      <div class="tp-split-head">
+        <span class="text-down">${isLow ? '▼ 低點停損／逢低賣出分點' : '▼ 高點先知／逢高出貨主力'}</span>
+        <span class="card-sub">點擊看歷史明細</span>
+      </div>
+      <div>${filteredSellers.length ? filteredSellers.map((b) => renderTurnBrokerRow(b, 'sell')).join('') : '<div class="card-sub">此篩選下無賣超分點</div>'}</div>
+    `;
+
+  const smartList = filterBrokerList(result.smartBrokers);
+  const smartHtml = smartList.length
+    ? smartList
+        .map(
+          (s, idx) => `
+      <button class="tp-broker-item" data-broker-id="${escapeHtml(s.id)}" type="button">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <span class="broker-rank">${String(idx + 1).padStart(2, '0')}</span>
+            <b style="font-size:13px;">${escapeHtml(s.name)}</b>
+            <span class="broker-id">${escapeHtml(s.id)}</span>
+            ${s.badge ? `<span class="tag smart-${s.badgeTone}">${escapeHtml(s.badge)}</span>` : ''}
+            ${s.tags.map((t) => `<span class="tag ${t.key}">${t.label}</span>`).join('')}
+          </div>
+          <div class="card-sub tabular">
+            低點買超 <span class="text-up">+${s.lowBuyLots}</span> 張 ・ 高點賣超 <span class="text-down">-${s.highSellLots}</span> 張
+          </div>
+        </div>
+        <div style="text-align:right;white-space:nowrap;">
+          <div class="tabular text-up" style="font-weight:800;font-size:13.5px;">勝率 ${s.winRate}%</div>
+          <div class="card-sub tabular">${s.hits}/${s.totalEvents} 次轉折</div>
+        </div>
+      </button>`
+        )
+        .join('')
+    : `<div class="card-sub">累積更多交易日分點 CSV 後，將自動統計低買高賣勝率最高的關鍵分點。</div>`;
+
+  const antiList = filterBrokerList(result.antiBrokers);
+  const antiHtml = antiList.length
+    ? `
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">高買低賣反指標分點</h2>
+          <span class="card-sub">轉折點反向操作居多</span>
+        </div>
+        ${antiList
+          .map(
+            (s) => `
+          <button class="tp-broker-item" data-broker-id="${escapeHtml(s.id)}" type="button">
+            <div>
+              <b>${escapeHtml(s.name)}</b> <span class="broker-id">${escapeHtml(s.id)}</span>
+              <span class="tag smart-warn">反指標</span>
+              <div class="card-sub tabular">高點追買 +${s.highBuyLots} ・ 低點殺出 -${s.lowSellLots} 張</div>
+            </div>
+            <div class="card-sub tabular">命中 ${s.hits}/${s.totalEvents}</div>
+          </button>`
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">股價波段轉折點</h2>
+        <span class="card-sub">點擊標記或卡片切換轉折日</span>
+      </div>
+      <div class="tp-controls">
+        <div class="tp-mini-seg" role="group" aria-label="轉折統計窗口">
+          <button class="tp-mini-btn ${state.turningRadius === 1 ? 'active' : ''}" data-tp-radius="1" type="button">轉折前後 ±1 日</button>
+          <button class="tp-mini-btn ${state.turningRadius === 0 ? 'active' : ''}" data-tp-radius="0" type="button">僅轉折當日</button>
+        </div>
+        <div class="tp-mini-seg" role="group" aria-label="資料來源篩選">
+          <button class="tp-mini-btn ${!state.turningRealOnly ? 'active' : ''}" data-tp-real="0" type="button">全部</button>
+          <button class="tp-mini-btn ${state.turningRealOnly ? 'active' : ''}" data-tp-real="1" type="button">只看實盤 CSV</button>
+        </div>
+      </div>
+      <div class="chart-legend">
+        <span><i class="legend-dot" style="background:var(--up)"></i>▲ 波段低點／轉強</span>
+        <span><i class="legend-dot" style="background:var(--down)"></i>▼ 波段高點／回檔</span>
+      </div>
+      ${renderTurningPointsChart(prices, turns, activeTurn.date)}
+      <div class="tp-pill-strip" style="margin-top:8px;">${pillsHtml}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title ${isLow ? 'text-up' : 'text-down'}">
+            ${isLow ? '▲' : '▼'} ${escapeHtml(activeTurn.date)} ${escapeHtml(activeTurn.label)}
+          </h2>
+          <div class="card-sub tabular">
+            收盤 ${activeTurn.close} 元${activeTurn.movePct ? ` ・ 後續波段 ${activeTurn.movePct > 0 ? '+' : ''}${activeTurn.movePct}%` : ''}
+          </div>
+          <div class="card-sub tabular">
+            統計窗口：${escapeHtml(activeTurn.windowDates.join('、'))}${activeTurn.hasRealCsv ? '（含實盤 CSV）' : activeTurn.hasDemoOnly ? '（範例資料）' : ''}
+          </div>
+        </div>
+      </div>
+      ${turnDetailBody}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">低買高賣神準分點榜</h2>
+        <span class="card-sub">跨 ${turns.filter((t) => !t.missingBrokerData).length} 個轉折點統計</span>
+      </div>
+      ${smartHtml}
+    </div>
+
+    ${antiHtml}
+  `;
+
+  container.querySelectorAll('[data-tp-date]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedTurningDate = el.dataset.tpDate;
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('[data-tp-radius]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.turningRadius = Number(btn.dataset.tpRadius);
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('[data-tp-real]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.turningRealOnly = btn.dataset.tpReal === '1';
+      renderBrokersTab();
+    });
+  });
+
+  container.querySelectorAll('.tp-broker-item').forEach((btn) => {
+    btn.addEventListener('click', () => openBrokerDrawer(btn.dataset.brokerId));
+  });
+
+  $('#btnTpGoImport')?.addEventListener('click', () => switchTab('import'));
+}
+
 function openBrokerDrawer(brokerId) {
   const { analysis, eligible } = getAnalysisForCurrentView();
-  if (!analysis) return;
+  const tpRes = analyzeTurningPointBrokers(state.merged.prices, state.merged.brokerDays, {
+    windowRadius: state.turningRadius,
+    customWatchIds: state.customWatchIds,
+    realOnly: state.turningRealOnly
+  });
+  const brokerTurnInfo = tpRes.smartById.get(brokerId) || null;
 
-  const broker = analysis.allBrokers.find((b) => b.id === brokerId);
+  let broker = analysis?.allBrokers.find((b) => b.id === brokerId) || null;
+  if (!broker && brokerTurnInfo) {
+    broker = {
+      id: brokerTurnInfo.id,
+      name: brokerTurnInfo.name,
+      netLots: 0,
+      buyLots: 0,
+      sellLots: 0,
+      costBasis: 0,
+      unrealizedPct: null,
+      volumeSharePct: 0,
+      streak: 0,
+      isAbnormal: false,
+      tags: brokerTurnInfo.tags || []
+    };
+  }
   if (!broker) return;
 
   // 取得該分點完整歷史（跨所有已儲存交易日）
@@ -674,6 +927,33 @@ function openBrokerDrawer(brokerId) {
       });
     }
   }
+
+  const turnEventsHtml =
+    brokerTurnInfo && brokerTurnInfo.events?.length
+      ? `
+      <div style="margin-bottom:12px;">
+        <div class="card-sub" style="margin-bottom:5px;">股價轉折點操作紀錄（命中 ${brokerTurnInfo.hits}/${brokerTurnInfo.hits + brokerTurnInfo.misses}）</div>
+        <div class="signal-list">
+          ${[...brokerTurnInfo.events]
+            .reverse()
+            .map(
+              (ev) => `
+            <div class="signal-item" style="justify-content:space-between;align-items:center;">
+              <div>
+                <div class="signal-title">${ev.type === 'low' ? '▲' : '▼'} ${escapeHtml(ev.date)} ${escapeHtml(ev.label)}（收 ${ev.close}）</div>
+                <div class="signal-detail tabular">
+                  ${ev.isGoodCall ? '✓ 抓對轉折' : '✕ 逆向操作'} ・ 均價 ${ev.avgPrice || '--'}${ev.hasRealCsv ? ' ・ 實盤 CSV' : ''}
+                </div>
+              </div>
+              <div class="tabular ${ev.netLots >= 0 ? 'text-up' : 'text-down'}" style="font-weight:800;white-space:nowrap;">
+                ${formatSigned(ev.netLots)} 張
+              </div>
+            </div>`
+            )
+            .join('')}
+        </div>
+      </div>`
+      : '';
 
   const isPinned = state.customWatchIds.has(brokerId);
   const body = $('#brokerDrawerBody');
@@ -695,16 +975,18 @@ function openBrokerDrawer(brokerId) {
 
     <div class="kpi-grid" style="margin-bottom:12px;">
       <div class="kpi-cell">
-        <div class="kpi-label"><span>區間淨買賣超</span><span>${analysis.windowDays} 日</span></div>
+        <div class="kpi-label"><span>區間淨買賣超</span><span>${analysis?.windowDays || 1} 日</span></div>
         <div class="kpi-value tabular ${broker.netLots >= 0 ? 'text-up' : 'text-down'}">${formatSigned(broker.netLots)} 張</div>
         <div class="kpi-foot tabular">買 ${broker.buyLots} / 賣 ${broker.sellLots} 張</div>
       </div>
       <div class="kpi-cell">
-        <div class="kpi-label"><span>均價成本</span><span>參考價 ${analysis.currentClose}</span></div>
+        <div class="kpi-label"><span>均價成本</span><span>參考價 ${analysis?.currentClose || '--'}</span></div>
         <div class="kpi-value tabular">${broker.costBasis ? broker.costBasis.toFixed(1) : '--'} 元</div>
         <div class="kpi-foot tabular">${broker.unrealizedPct !== null ? `未實現 ${broker.unrealizedPct >= 0 ? '+' : ''}${broker.unrealizedPct}%` : `佔量 ${broker.volumeSharePct}%`}</div>
       </div>
     </div>
+
+    ${turnEventsHtml}
 
     <div class="card-sub" style="margin-bottom:4px;">近期每日進出趨勢（張）</div>
     ${renderBrokerHistoryChart(fullHistory)}
