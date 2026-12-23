@@ -297,16 +297,25 @@ def aggregate_broker_rows(stock_code: str, date_iso: str, rows: list[dict], sour
                 "sellShares": 0.0,
                 "buyAmount": 0.0,
                 "sellAmount": 0.0,
+                "levels": {},
             },
         )
         entry["buyShares"] += b_sh
         entry["sellShares"] += s_sh
         entry["buyAmount"] += b_sh * price
         entry["sellAmount"] += s_sh * price
+        if price > 0:
+            lv = entry["levels"].setdefault(price, [price, 0.0, 0.0])
+            lv[1] += b_sh
+            lv[2] += s_sh
 
     brokers = []
     for b in grouped.values():
         net_sh = b["buyShares"] - b["sellShares"]
+        sorted_levels = [
+            [lv[0], round(lv[1]), round(lv[2])]
+            for _, lv in sorted(b["levels"].items(), key=lambda kv: kv[0])
+        ]
         brokers.append(
             {
                 "id": b["id"],
@@ -321,6 +330,7 @@ def aggregate_broker_rows(stock_code: str, date_iso: str, rows: list[dict], sour
                 "sellAmount": round(b["sellAmount"]),
                 "avgBuyPrice": round(b["buyAmount"] / b["buyShares"], 2) if b["buyShares"] > 0 else 0,
                 "avgSellPrice": round(b["sellAmount"] / b["sellShares"], 2) if b["sellShares"] > 0 else 0,
+                "levels": sorted_levels,
             }
         )
 
