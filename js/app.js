@@ -335,18 +335,26 @@ function getAnalysisForCurrentView() {
   const { brokerDays, prices, institutional, margin } = state.merged;
   const cutoff = state.selectedDate;
   const eligible = cutoff ? brokerDays.filter((d) => d.date <= cutoff) : brokerDays;
-  const priceDay = prices.find((p) => p.date === cutoff) || prices[prices.length - 1] || null;
-  const instDay = institutional.find((x) => x.date === cutoff) || institutional[institutional.length - 1] || null;
-  const marginDay = margin.find((x) => x.date === cutoff) || margin[margin.length - 1] || null;
+  const exactPriceDay = cutoff ? prices.find((p) => p.date === cutoff) || null : prices[prices.length - 1] || null;
+  const prevPriceDay = cutoff
+    ? [...prices].filter((p) => p.date < cutoff).sort((a, b) => a.date.localeCompare(b.date)).at(-1) || null
+    : null;
+  const instDay =
+    (cutoff ? institutional.find((x) => x.date === cutoff) : null) || institutional[institutional.length - 1] || null;
+  const marginDay =
+    (cutoff ? margin.find((x) => x.date === cutoff) : null) || margin[margin.length - 1] || null;
+
+  const latestBrokerDay = eligible[eligible.length - 1] || null;
+  const refClose = exactPriceDay?.close || latestBrokerDay?.vwap || 0;
 
   const analysis = analyzeChipWindow(eligible, state.windowDays, {
-    currentClose: priceDay?.close || 0,
+    currentClose: refClose,
     customWatchIds: state.customWatchIds,
-    institutionalDay: instDay,
-    marginDay
+    institutionalDay: cutoff && instDay?.date === cutoff ? instDay : null,
+    marginDay: cutoff && marginDay?.date === cutoff ? marginDay : null
   });
 
-  return { analysis, eligible, priceDay, instDay, marginDay };
+  return { analysis, eligible, priceDay: exactPriceDay, prevPriceDay, instDay, marginDay };
 }
 
 function renderAll() {
@@ -359,7 +367,7 @@ function renderAll() {
 }
 
 function renderHeader() {
-  const { priceDay, analysis } = getAnalysisForCurrentView();
+  const { priceDay, prevPriceDay, analysis } = getAnalysisForCurrentView();
   const badge = $('#dataBadge');
   const isLive = analysis && analysis.latestSource !== 'demo';
 
@@ -389,12 +397,20 @@ function renderHeader() {
     changeEl.textContent = `${ch > 0 ? '▲' : ch < 0 ? '▼' : ''} ${ch > 0 ? '+' : ''}${ch} (${pct > 0 ? '+' : ''}${pct}%)`;
     changeEl.className = `quote-change tabular ${cls}`;
     volEl.textContent = `量 ${Math.round(priceDay.volumeLots || 0).toLocaleString('zh-TW')} 張`;
-  } else if (analysis) {
-    titleEl.textContent = analysis.vwap ? analysis.vwap.toFixed(2) : '--';
-    titleEl.className = 'quote-price tabular';
-    changeEl.textContent = '分點均價';
-    changeEl.className = 'quote-change text-muted';
-    volEl.textContent = `量 ${Math.round(analysis.totalVolumeLots).toLocaleString('zh-TW')} 張`;
+  } else if (analysis && analysis.vwap > 0) {
+    const vwap = Number(analysis.vwap);
+    const estCh = prevPriceDay?.close ? +(vwap - Number(prevPriceDay.close)).toFixed(1) : null;
+    const estPct = prevPriceDay?.close ? +((estCh / Number(prevPriceDay.close)) * 100).toFixed(2) : null;
+    const cls = estCh !== null ? (estCh > 0 ? 'text-up' : estCh < 0 ? 'text-down' : '') : '';
+
+    titleEl.textContent = vwap.toLocaleString('zh-TW', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    titleEl.className = `quote-price tabular ${cls}`;
+    changeEl.textContent =
+      estCh !== null
+        ? `CSV均價 ${estCh >= 0 ? '+' : ''}${estCh} (${estPct >= 0 ? '+' : ''}${estPct}%)`
+        : 'CSV 均價（收盤待同步）';
+    changeEl.className = `quote-change tabular ${cls || 'text-muted'}`;
+    volEl.textContent = `量 ${Math.round(analysis.totalVolumeLots || 0).toLocaleString('zh-TW')} 張`;
   } else {
     titleEl.textContent = '--';
     changeEl.textContent = '請先匯入分點 CSV';

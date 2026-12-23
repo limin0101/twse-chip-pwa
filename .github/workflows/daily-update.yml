@@ -2,7 +2,8 @@ name: Daily TWSE Chip Data Update
 
 on:
   schedule:
-    # 台灣時間週一至週五 18:30 與 21:30 自動更新（UTC+8）
+    # 台灣時間週一至週五 16:40、18:30、21:30 自動更新（UTC+8）
+    - cron: "40 8 * * 1-5"
     - cron: "30 10 * * 1-5"
     - cron: "30 13 * * 1-5"
   workflow_dispatch:
