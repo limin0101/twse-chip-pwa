@@ -34,11 +34,12 @@ import {
   decodeCsvBuffer,
   generateSampleTwseCsv,
   inferMetaFromFilename,
-  parseBrokerCsvText
+  parseBrokerCsvText,
+  parseBrokerXlsxBuffer
 } from './parser.js';
 
-const APP_VERSION = 'v1.7';
-const APP_BUILD_DATE = '2026-12-22';
+const APP_VERSION = 'v1.9';
+const APP_BUILD_DATE = '2026-12-25';
 
 const DEFAULT_WATCHLIST = [
   { code: '6446', name: '藥華藥', industry: '生技醫療業' }
@@ -243,6 +244,10 @@ async function loadStockData(code) {
     }
   } catch {
     remote = null;
+  }
+  // 單檔版（Muse 空間）：改用內嵌資料
+  if (!remote && window.__EMBEDDED_DATA__ && window.__EMBEDDED_DATA__.stockCode === code) {
+    remote = window.__EMBEDDED_DATA__;
   }
   state.remoteData = remote;
 
@@ -1329,18 +1334,18 @@ function renderImportTab() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">步驟二：匯入官方 CSV 建檔分析</h2>
-        <span class="card-sub">自動偵測 Big5 / UTF-8</span>
+        <h2 class="card-title">步驟二：匯入分點 CSV / Excel (.xlsx) 建檔</h2>
+        <span class="card-sub">支援多工作表整月匯入</span>
       </div>
       <div style="margin-bottom:10px;">
-        <label class="card-sub" for="importDateInput" style="display:block;margin-bottom:4px;">交易日期（若檔名含日期會自動帶入，否則套用此日期）</label>
+        <label class="card-sub" for="importDateInput" style="display:block;margin-bottom:4px;">交易日期（若檔名或 Excel 工作表含日期會自動帶入，否則套用此日期）</label>
         <input id="importDateInput" type="date" class="text-input tabular" value="${escapeHtml(todayStr)}" />
       </div>
 
-      <div id="csvDropzone" class="dropzone" tabindex="0" role="button" aria-label="選擇或拖曳證交所分點 CSV">
-        <div style="font-weight:700;margin-bottom:4px;">點此選擇證交所 CSV 檔（支援多檔一次匯入）</div>
-        <div class="card-sub">相容 bsr.twse.com.tw 雙欄 CSV、Big5 編碼及 FinMind CSV</div>
-        <input id="csvFileInput" type="file" accept=".csv,text/csv" multiple class="hidden" />
+      <div id="csvDropzone" class="dropzone" tabindex="0" role="button" aria-label="選擇或拖曳證交所分點 CSV 或 Excel">
+        <div style="font-weight:700;margin-bottom:4px;">點此選擇 CSV 或 .xlsx 檔（支援多檔 / 整月一次匯入）</div>
+        <div class="card-sub">相容 bsr.twse.com.tw 雙欄 CSV（Big5/UTF-8）、多工作表 Excel (.xlsx) 及 FinMind CSV</div>
+        <input id="csvFileInput" type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple class="hidden" />
       </div>
 
       <div class="btn-row" style="margin-top:10px;">
@@ -1487,54 +1492,72 @@ function renderImportTab() {
 
 async function handleCsvFiles(fileList) {
   const fallbackDate = $('#importDateInput')?.value || getTodayTaipeiDate();
-  let successCount = 0;
+  let successDays = 0;
   let lastDate = null;
   let lastCode = state.stockCode;
 
   for (const file of Array.from(fileList)) {
     try {
       const buf = await file.arrayBuffer();
-      const text = decodeCsvBuffer(buf);
+      const head = new Uint8Array(buf.slice(0, 4));
+      const isZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04;
+      const isXlsx = /\.xlsx$/i.test(file.name) || isZip;
       const inferred = inferMetaFromFilename(file.name);
-      const parsed = parseBrokerCsvText(text, {
-        stockCode: inferred.stockCode || state.stockCode,
-        date: inferred.date || fallbackDate
-      });
 
-      const targetCode = parsed.stockCode || state.stockCode;
-      const targetDate = parsed.date || fallbackDate;
-
-      // 若匯入新股票代號，自動加入自選股清單
-      if (!state.watchlist.some((w) => w.code === targetCode)) {
-        state.watchlist.push({ code: targetCode, name: targetCode, industry: '' });
-        await setMeta('watchlist', state.watchlist);
-        renderStockSelect();
+      let parsedList = [];
+      if (isXlsx) {
+        showToast(`正在解析 ${file.name}…`);
+        parsedList = await parseBrokerXlsxBuffer(buf, {
+          stockCode: inferred.stockCode || state.stockCode,
+          date: inferred.date || fallbackDate
+        });
+      } else {
+        const text = decodeCsvBuffer(buf);
+        const parsed = parseBrokerCsvText(text, {
+          stockCode: inferred.stockCode || state.stockCode,
+          date: inferred.date || fallbackDate
+        });
+        parsedList = [parsed];
       }
 
-      await saveBrokerDay({
-        stockCode: targetCode,
-        date: targetDate,
-        source: 'csv',
-        vwap: parsed.vwap,
-        totalVolumeShares: parsed.totalVolumeShares,
-        totalVolumeLots: parsed.totalVolumeLots,
-        brokers: parsed.brokers
-      });
+      for (const parsed of parsedList) {
+        const targetCode = parsed.stockCode || state.stockCode;
+        const targetDate = parsed.date || fallbackDate;
 
-      successCount++;
-      lastDate = targetDate;
-      lastCode = targetCode;
+        // 若匯入新股票代號，自動加入自選股清單
+        if (!state.watchlist.some((w) => w.code === targetCode)) {
+          state.watchlist.push({ code: targetCode, name: targetCode, industry: '' });
+          await setMeta('watchlist', state.watchlist);
+          renderStockSelect();
+        }
+
+        await saveBrokerDay({
+          stockCode: targetCode,
+          date: targetDate,
+          source: isXlsx ? 'xlsx' : 'csv',
+          vwap: parsed.vwap,
+          totalVolumeShares: parsed.totalVolumeShares,
+          totalVolumeLots: parsed.totalVolumeLots,
+          brokers: parsed.brokers
+        });
+
+        successDays++;
+        if (!lastDate || targetDate > lastDate) {
+          lastDate = targetDate;
+        }
+        lastCode = targetCode;
+      }
     } catch (err) {
       showToast(`${file.name} 解析失敗：${err.message}`);
     }
   }
 
-  if (successCount > 0) {
+  if (successDays > 0) {
     state.stockCode = lastCode;
     state.selectedDate = lastDate;
     renderStockSelect();
     await loadStockData(state.stockCode);
-    showToast(`成功匯入 ${successCount} 檔 CSV（最新日期 ${lastDate}）`);
+    showToast(`成功匯入 ${successDays} 個交易日（最新日期 ${lastDate}）`);
     switchTab('overview');
   }
 }

@@ -410,3 +410,243 @@ export function generateSampleTwseCsv(stockCode = '6446', basePrice = 1290) {
 
   return rows.join('\r\n');
 }
+
+// ============================================================================
+// 零依賴 .xlsx 多工作表分點檔案解析器（使用瀏覽器內建 DecompressionStream）
+// ============================================================================
+
+function decodeXmlEntities(str) {
+  return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function getXmlAttr(tag, name) {
+  const m = tag.match(new RegExp(`(?:^|\\s)${name}="([^"]*)"`));
+  return m ? decodeXmlEntities(m[1]) : null;
+}
+
+function colRefToIndex(ref) {
+  const letters = (ref || '').replace(/\d+$/, '').toUpperCase();
+  let idx = 0;
+  for (let i = 0; i < letters.length; i++) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return idx > 0 ? idx - 1 : -1;
+}
+
+async function inflateRawBytes(compressed) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('此瀏覽器不支援內建解壓縮，請更新瀏覽器或改用 CSV 匯入');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(compressed).then(() => writer.close());
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  await writePromise;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function readZipEntries(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+  const decoder = new TextDecoder('utf-8');
+
+  // Find End of Central Directory (EOCD) signature 0x06054b50
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) {
+    throw new Error('無效的 .xlsx 檔案（找不到 ZIP 目錄）');
+  }
+
+  const cdCount = view.getUint16(eocd + 10, true);
+  let ptr = view.getUint32(eocd + 16, true);
+  const entries = new Map();
+
+  for (let i = 0; i < cdCount; i++) {
+    if (view.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOffset = view.getUint32(ptr + 42, true);
+    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    entries.set(name, { method, compSize, localOffset });
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return {
+    has: (name) => entries.has(name),
+    async readText(name) {
+      const e = entries.get(name);
+      if (!e) return null;
+      const lhNameLen = view.getUint16(e.localOffset + 26, true);
+      const lhExtraLen = view.getUint16(e.localOffset + 28, true);
+      const dataStart = e.localOffset + 30 + lhNameLen + lhExtraLen;
+      const slice = bytes.subarray(dataStart, dataStart + e.compSize);
+      if (e.method === 0) return decoder.decode(slice);
+      if (e.method === 8) return decoder.decode(await inflateRawBytes(slice));
+      throw new Error(`不支援的壓縮方式 (${e.method})`);
+    }
+  };
+}
+
+function parseSharedStringsXml(xml) {
+  if (!xml) return [];
+  const sst = [];
+  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+  let m;
+  while ((m = siRe.exec(xml)) !== null) {
+    let text = '';
+    const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+    let tm;
+    while ((tm = tRe.exec(m[1])) !== null) {
+      text += decodeXmlEntities(tm[1]);
+    }
+    sst.push(text);
+  }
+  return sst;
+}
+
+function worksheetXmlToCsv(xml, sst) {
+  const lines = [];
+  const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
+  let rm;
+  while ((rm = rowRe.exec(xml)) !== null) {
+    const rowContent = rm[1];
+    const cells = [];
+    const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+    let cm;
+    let seqIdx = 0;
+    while ((cm = cellRe.exec(rowContent)) !== null) {
+      const attrs = cm[1];
+      const inner = cm[2] || '';
+      const ref = getXmlAttr(attrs, 'r');
+      const colIdx = ref ? colRefToIndex(ref) : seqIdx;
+      const idx = colIdx >= 0 ? colIdx : seqIdx;
+      seqIdx = idx + 1;
+
+      const t = getXmlAttr(attrs, 't');
+      let val = '';
+      if (t === 's') {
+        const vm = inner.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+        if (vm) val = sst[Number(vm[1])] ?? '';
+      } else if (t === 'inlineStr') {
+        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+        let tm;
+        while ((tm = tRe.exec(inner)) !== null) {
+          val += decodeXmlEntities(tm[1]);
+        }
+      } else {
+        const vm = inner.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+        if (vm) val = decodeXmlEntities(vm[1]);
+      }
+      cells[idx] = val;
+    }
+    if (cells.length) {
+      const escaped = [];
+      for (let i = 0; i < cells.length; i++) {
+        const v = cells[i] ?? '';
+        escaped.push(/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+      }
+      lines.push(escaped.join(','));
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 解析多工作表 .xlsx 分點檔（每個工作表名稱為 YYYY-MM-DD，內容為證交所雙欄格式）
+ * 回傳每個有效交易日的解析結果陣列
+ */
+export async function parseBrokerXlsxBuffer(arrayBuffer, options = {}) {
+  const zip = readZipEntries(arrayBuffer);
+  const wbXml = await zip.readText('xl/workbook.xml');
+  const relsXml = await zip.readText('xl/_rels/workbook.xml.rels');
+  if (!wbXml || !relsXml) {
+    throw new Error('找不到 Excel 工作表結構（xl/workbook.xml）');
+  }
+
+  const relMap = new Map();
+  const relRe = /<Relationship\b([^>]*?)\/>/g;
+  let relm;
+  while ((relm = relRe.exec(relsXml)) !== null) {
+    const id = getXmlAttr(relm[1], 'Id');
+    const target = getXmlAttr(relm[1], 'Target');
+    if (id && target) {
+      const norm = target.startsWith('/') ? target.slice(1) : `xl/${target.replace(/^xl\//, '')}`;
+      relMap.set(id, norm);
+    }
+  }
+
+  const sstXml = zip.has('xl/sharedStrings.xml') ? await zip.readText('xl/sharedStrings.xml') : null;
+  const sst = parseSharedStringsXml(sstXml);
+
+  const sheets = [];
+  const sheetRe = /<sheet\b([^>]*?)\/>/g;
+  let sm;
+  while ((sm = sheetRe.exec(wbXml)) !== null) {
+    const name = getXmlAttr(sm[1], 'name');
+    const rid = getXmlAttr(sm[1], 'r:id') || getXmlAttr(sm[1], 'id');
+    const path = rid ? relMap.get(rid) : null;
+    if (name && path) sheets.push({ name, path });
+  }
+
+  if (!sheets.length) {
+    throw new Error('Excel 檔案中沒有可讀取的工作表');
+  }
+
+  const results = [];
+  for (const sheet of sheets) {
+    const sheetXml = await zip.readText(sheet.path);
+    if (!sheetXml) continue;
+    const csvText = worksheetXmlToCsv(sheetXml, sst);
+    const sheetMeta = inferMetaFromFilename(sheet.name);
+    try {
+      const parsed = parseBrokerCsvText(csvText, {
+        stockCode: options.stockCode || sheetMeta.stockCode || null,
+        date: sheetMeta.date || options.date || null
+      });
+      if (parsed.brokers?.length) {
+        results.push({
+          ...parsed,
+          sheetName: sheet.name
+        });
+      }
+    } catch {
+      // 略過非分點明細的工作表
+    }
+  }
+
+  if (!results.length) {
+    throw new Error('Excel 內找不到符合證交所分點格式的工作表');
+  }
+  return results;
+}
+
